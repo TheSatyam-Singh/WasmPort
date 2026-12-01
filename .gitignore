@@ -1,0 +1,42 @@
+# Local game data, extracted assets, and generated shaders (NEVER commit)
+local-data/
+work/
+extracted/
+mirror/
+game/
+GTA6_GAME_DIR/
+*.rpf
+*.xvd
+*.xvc
+*.ttpf
+*.awc
+*.spv
+*.dxbc
+*.wgsl.pack
+*.pgim
+# User-supplied BCPack format tables (docs/BCPACK.md): never committed
+*.pg6bcpak
+bcpack-tables*
+
+# Build outputs
+/target/
+web/dist/
+runtime/build*/
+*.wasm
+*.wasm.map
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node / JS
+node_modules/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

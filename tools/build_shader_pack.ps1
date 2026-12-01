@@ -1,0 +1,154 @@
+<#
+.SYNOPSIS
+  Rebuild the standard shader pack from a pipeline dump with the current translator and write it to a NEW versioned
+  directory (the old pack is never touched). Chains the documented tools: `playgta6-shaders pack-rdna2`,
+  tools/stage_reflection_sidecar.py (--unresolved-sources) and, with -MergeWith, tools/merge_wgsl_packs.py.
+.EXAMPLE
+  .\tools\build_shader_pack.ps1 -Dump D:\pg6\dump -MergeWith D:\pg6\old\merged.wgsl.pack
+  $env:PLAYGTA6_NATIVE_SHADER_PACK = "<printed merged.wgsl.pack>"; .\tools\play_native.ps1 -Prebuilt
+.NOTES
+  -Dump        directory of stage blobs written by a native boot (`python tools/run_native_boot.py --preset long
+               --dump-pipelines <dir> ...`, the harness's --dump-pipelines), or any input dir pack-rdna2 accepts. Use a fresh
+               dump: the translator only packs what the dump holds.
+  -OutDir      default work/shader-packs/<short commit>[-N] (gitignored; never reuses an existing directory).
+  -MergeWith   older packs (with their .reflect.json) to union in; the new pack wins every stage it has a sidecar entry
+               for (merge_wgsl_packs.py --prefer-first: an old entry with more resolved bindings must not mask a
+               translator fix), so stages missing from the dump are kept. The merged pack is <OutDir>\merged.wgsl.pack (+ .reflect.json), the plain new pack is in
+               <OutDir>\parts\. Pass the merged file to play_native.ps1 -ShaderPack / PLAYGTA6_NATIVE_SHADER_PACK.
+  -Manifest    the dump's manifest.json, passed to pack-rdna2 as `--manifest`. Default: <Dump>\manifest.json when it exists.
+               Without it the translator sees only loose blobs and cannot type fragment MRT outputs from the pipelines'
+               rtv_formats (uint/sint render targets then come out as Float and the pipeline fails to create), nor
+               pair stages; a dump without a manifest warns.
+  -Verify      after building, run the offline WGSL gate on the final pack (tools/check_shader_pack.py: naga parses and
+               validates every module; counts by error class + sample hashes, no source) and write the report to
+               <OutDir>\wgsl-check.json. Failing modules do not delete the pack; the script exits 1 so it is not mistaken for
+               a clean one. Adds a release build of the check_wgsl_pack example and a few minutes on a multi-GiB pack.
+  -Tint        with -Verify: path to Dawn's tint.exe (from a Dawn build tree). Every module is also validated with Tint, the
+               compiler the native runtime uses; naga-vs-Tint disagreements are reported as their own classes and the per-module
+               table goes to <OutDir>\wgsl-check.tsv. Optional: without it only naga runs.
+  -DryRun      print the commands that would run (and the resolved manifest) without building or writing anything.
+  build-info.json  written next to the output (<OutDir>\build-info.json): the lineage of this pack (translator commit and
+               dirty flag, dump, manifest, merge inputs with size and mtime, flags, output paths). status is "started" until
+               the build finishes and "done" afterwards, so a failed build still says what it was. Paths only, no game bytes.
+  Lineage, verification and the table of packs built so far: docs/SHADER_PACKS.md.
+  Output is derived from the game's shaders: it stays under work/ or another path outside the repository, never committed.
+#>
+param(
+    [Parameter(Mandatory = $true)][string]$Dump,
+    [string]$OutDir = "",
+    [string[]]$MergeWith = @(),
+    [string]$Manifest = "",
+    [int]$Jobs = 0,
+    [switch]$Verify,
+    [string]$Tint = "",
+    [switch]$DryRun,
+    [switch]$Help
+)
+$ErrorActionPreference = "Stop"
+if ($Help) { Get-Help $PSCommandPath -Detailed; exit 0 }
+$repo = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path -LiteralPath $Dump -PathType Container)) { throw "Pipeline dump directory not found: $Dump" }
+if (-not $Manifest) {
+    $auto = Join-Path $Dump "manifest.json"
+    if (Test-Path -LiteralPath $auto -PathType Leaf) { $Manifest = $auto }
+    else { Write-Warning "no manifest.json in ${Dump}: render-target formats (rtv_formats) are unknown to the translator, uint/sint fragment outputs will be typed Float" }
+} elseif (-not (Test-Path -LiteralPath $Manifest -PathType Leaf)) { throw "-Manifest not found: $Manifest" }
+foreach ($m in $MergeWith) { if (-not (Test-Path -LiteralPath $m -PathType Leaf)) { throw "-MergeWith pack not found: $m" } }
+if (-not $OutDir) {
+    $short = (& git -C $repo rev-parse --short=8 HEAD).Trim()
+    $OutDir = Join-Path $repo "work/shader-packs/$short"
+    $n = 1
+    while (Test-Path -LiteralPath $OutDir) { $n++; $OutDir = Join-Path $repo "work/shader-packs/$short-$n" }
+} elseif (Test-Path -LiteralPath $OutDir) {
+    throw "Output directory exists: $OutDir (pick a new one; packs are versioned, never overwritten)."
+}
+$OutDir = [IO.Path]::GetFullPath($OutDir)
+$parts = Join-Path $OutDir "parts"
+if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $parts | Out-Null }
+$pack = Join-Path $parts "std.wgsl.pack"
+$summary = Join-Path $parts "pack.json"
+$preferFirst = $MergeWith.Count -gt 0
+$jobArgs = if ($Jobs -gt 0) { @("--jobs", $Jobs) } else { @() }
+# Manifest mode is strict about vertex shaders missing outputs a paired fragment shader reads and then fails the whole
+# pack on one such pair; --best-effort records those stages as failures and packs the rest.
+$manifestArgs = if ($Manifest) { @("--manifest", "`"$Manifest`"", "--best-effort") } else { @() }
+
+function Get-BuildInfo([string]$Status, [string]$Final) {
+    $dirty = [bool](& git -C $repo status --porcelain --untracked-files=no)
+    [ordered]@{
+        schema = "playgta6-shader-pack-build-info"
+        version = 1
+        status = $Status
+        built_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        commit = (& git -C $repo rev-parse HEAD).Trim()
+        dirty = $dirty
+        dump = [IO.Path]::GetFullPath($Dump)
+        manifest = $(if ($Manifest) { [IO.Path]::GetFullPath($Manifest) } else { $null })
+        merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
+        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $Jobs; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify }
+        pack = $pack
+        merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
+        wgsl_check = $(if ($Verify) { $wgslCheck } else { $null })
+        final = $(if ($Final) { $Final } else { $null })
+    } | ConvertTo-Json -Depth 5
+}
+$buildInfo = Join-Path $OutDir "build-info.json"
+$wgslCheck = Join-Path $OutDir "wgsl-check.json"
+$wgslDetail = Join-Path $OutDir "wgsl-check.tsv"
+
+Push-Location $repo
+try {
+    Write-Host "[pack] translating $Dump -> $pack"
+    # The --json summary is ~160 MB: let the process write it raw instead of piping it through PowerShell.
+    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $jobArgs
+    if ($DryRun) {
+        Write-Host "[dry-run] build-info.json -> $buildInfo"
+        Write-Host (Get-BuildInfo "dry-run" "")
+        Write-Host "[dry-run] cargo $($cargoArgs -join ' ') > $summary"
+        Write-Host "[dry-run] python tools/stage_reflection_sidecar.py $summary --out $pack.reflect.json --unresolved-sources --verify-pack $pack"
+        $stampFlag = if ($Manifest) { " --manifest-used" } else { "" }
+        Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $pack --repo $repo --emit-interstage$stampFlag"
+        if ($MergeWith.Count -gt 0) {
+            $dryMerged = Join-Path $OutDir "merged.wgsl.pack"
+            Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $dryMerged --prefer-first --verify"
+            Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $dryMerged --repo $repo --emit-interstage$stampFlag"
+        }
+        if ($Verify) { Write-Host "[dry-run] python tools/check_shader_pack.py <final pack> --json-out $wgslCheck$(if ($Tint) { " --tint $Tint --detail-out $wgslDetail" })" }
+        exit 0
+    }
+    [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "started" ""))
+    # Below-normal priority and no start while a perf boot holds the boot lock (tools/build_yield.py).
+    $p = Start-Process -FilePath "python" -ArgumentList (@("`"$(Join-Path $PSScriptRoot "build_yield.py")`"", "run", "--", "cargo") + $cargoArgs) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $summary
+    if ($p.ExitCode -ne 0) { throw "pack-rdna2 failed (exit $($p.ExitCode))" }
+    & python tools/stage_reflection_sidecar.py $summary --out "$pack.reflect.json" --unresolved-sources --verify-pack $pack
+    if ($LASTEXITCODE -ne 0) { throw "stage_reflection_sidecar failed (exit $LASTEXITCODE)" }
+    $stampArgs = @("tools/artifact_stamps.py", "write-shader-stamp", "--pack", $pack, "--repo", $repo, "--emit-interstage")
+    if ($Manifest) { $stampArgs += "--manifest-used" }
+    & python @stampArgs
+    if ($LASTEXITCODE -ne 0) { throw "artifact_stamps write-shader-stamp failed (exit $LASTEXITCODE)" }
+    $final = $pack
+    if ($MergeWith.Count -gt 0) {
+        $final = Join-Path $OutDir "merged.wgsl.pack"
+        & python tools/merge_wgsl_packs.py $pack @MergeWith --out $final --prefer-first --verify
+        if ($LASTEXITCODE -ne 0) { throw "merge_wgsl_packs failed (exit $LASTEXITCODE)" }
+        $mergedStampArgs = @("tools/artifact_stamps.py", "write-shader-stamp", "--pack", $final, "--repo", $repo, "--emit-interstage")
+        if ($Manifest) { $mergedStampArgs += "--manifest-used" }
+        & python @mergedStampArgs
+        if ($LASTEXITCODE -ne 0) { throw "artifact_stamps write-shader-stamp failed (exit $LASTEXITCODE)" }
+    }
+    [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "done" $final))
+    if ($Verify) {
+        Write-Host "[pack] verify: naga parse + validate of every module in $final"
+        $checkArgs = @($final, "--json-out", $wgslCheck)
+        if ($Tint) { $checkArgs += @("--tint", $Tint, "--detail-out", $wgslDetail) }
+        & python tools/check_shader_pack.py @checkArgs
+        $verifyExit = $LASTEXITCODE
+    }
+} finally { Pop-Location }
+Write-Host "[pack] done: $final"
+Write-Host "[pack] use it:  `$env:PLAYGTA6_NATIVE_SHADER_PACK = '$final'; .\tools\play_native.ps1 -Prebuilt"
+Write-Host "[pack] or once: .\tools\play_native.ps1 -Prebuilt -ShaderPack '$final'   (browser build: PLAYGTA6_SHADER_PACK / play_local.ps1 -ShaderPack)"
+if ($Verify -and $verifyExit -ne 0) {
+    Write-Warning "wgsl check failed (exit $verifyExit): see $wgslCheck; do not switch to this pack before a boot compares it with the play pack (docs/SHADER_PACKS.md)"
+    exit 1
+}

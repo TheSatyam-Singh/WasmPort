@@ -1,0 +1,20 @@
+[package]
+name = "playgta6-shaders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "playgta6-shaders"
+path = "src/main.rs"
+
+[dependencies]
+naga = { version = "30", features = ["spv-in", "wgsl-out"] }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+
+# Run the example's unit tests under `cargo test` (the offline pack gate has its own synthetic good/bad WGSL tests).
+[[example]]
+name = "check_wgsl_pack"
+test = true

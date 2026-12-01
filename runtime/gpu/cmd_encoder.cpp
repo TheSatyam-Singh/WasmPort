@@ -1,0 +1,356 @@
+#include "gpu/cmd_encoder.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+
+#include "os/host_memory.h"
+
+namespace playgta6::gpu {
+
+namespace {
+// Every encoder's capacity for the boot report's host_memory owners (os/host_memory.h).
+void note_capacity(size_t before, size_t after) noexcept {
+    if (before != after) {
+        os::host_memory_add_owner_bytes(os::HostOwner::kCmdEncoders,
+                                        static_cast<int64_t>(after) - static_cast<int64_t>(before));
+    }
+}
+}  // namespace
+
+CommandEncoder::~CommandEncoder() noexcept {
+    std::free(data_);
+    note_capacity(capacity_, 0);
+}
+
+CommandEncoder::CommandEncoder(const CommandEncoder& other) {
+    if (other.size_ > 0) {
+        void* mem = std::malloc(other.size_);
+        if (mem == nullptr) {
+            std::abort();
+        }
+        std::memcpy(mem, other.data_, other.size_);
+        data_ = static_cast<uint8_t*>(mem);
+        size_ = other.size_;
+        capacity_ = other.size_;
+        note_capacity(0, capacity_);
+    }
+}
+
+CommandEncoder& CommandEncoder::operator=(const CommandEncoder& other) {
+    if (this == &other) {
+        return *this;
+    }
+    if (other.size_ == 0) {
+        size_ = 0;
+        return *this;
+    }
+    if (other.size_ > capacity_) {
+        void* new_mem = std::malloc(other.size_);
+        if (new_mem == nullptr) {
+            std::abort();
+        }
+        std::free(data_);
+        data_ = static_cast<uint8_t*>(new_mem);
+        note_capacity(capacity_, other.size_);
+        capacity_ = other.size_;
+    }
+    std::memcpy(data_, other.data_, other.size_);
+    size_ = other.size_;
+    return *this;
+}
+
+CommandEncoder::CommandEncoder(CommandEncoder&& other) noexcept
+    : data_(other.data_), size_(other.size_), capacity_(other.capacity_) {
+    other.data_ = nullptr;
+    other.size_ = 0;
+    other.capacity_ = 0;
+}
+
+CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    std::free(data_);
+    note_capacity(capacity_, 0);
+    data_ = other.data_;
+    size_ = other.size_;
+    capacity_ = other.capacity_;
+    other.data_ = nullptr;
+    other.size_ = 0;
+    other.capacity_ = 0;
+    return *this;
+}
+
+void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
+    size_ = 0;
+    if (max_retain_bytes == 0) {
+        std::free(data_);
+        data_ = nullptr;
+        note_capacity(capacity_, 0);
+        capacity_ = 0;
+        return;
+    }
+    if (capacity_ > max_retain_bytes) {
+        std::free(data_);
+        data_ = nullptr;
+        note_capacity(capacity_, 0);
+        capacity_ = 0;
+        void* shrunk = std::malloc(max_retain_bytes);
+        if (shrunk != nullptr) {
+            data_ = static_cast<uint8_t*>(shrunk);
+            capacity_ = max_retain_bytes;
+            note_capacity(0, capacity_);
+        }
+    }
+}
+
+void CommandEncoder::clear_and_trim(size_t floor) {
+    const size_t used = size_;
+    if (capacity_ > floor && capacity_ / 4 > used) {
+        reset_and_shrink(used > floor / 2 ? used * 2 : floor);
+    } else {
+        clear();
+    }
+}
+
+void CommandEncoder::append_raw(const void* bytes, size_t byte_size) {
+    if (bytes == nullptr || byte_size == 0) {
+        return;
+    }
+    // Guard against appending a slice from our own buffer across a reallocation.
+    const auto src_addr = reinterpret_cast<uintptr_t>(bytes);
+    const auto base_addr = reinterpret_cast<uintptr_t>(data_);
+    if (data_ != nullptr && src_addr >= base_addr && src_addr < base_addr + capacity_) {
+        const size_t src_offset = static_cast<size_t>(src_addr - base_addr);
+        uint8_t* dst = reserve_append(byte_size);
+        std::memmove(dst, data_ + src_offset, byte_size);
+        return;
+    }
+    uint8_t* dst = reserve_append(byte_size);
+    std::memcpy(dst, bytes, byte_size);
+}
+
+void CommandEncoder::grow_append(size_t extra_bytes) {
+    if (extra_bytes > std::numeric_limits<size_t>::max() - size_) {
+        std::abort();
+    }
+    grow_for(size_ + extra_bytes);
+}
+
+void CommandEncoder::grow_for(size_t required_capacity) {
+    if (required_capacity <= capacity_) {
+        return;
+    }
+    size_t new_cap = (capacity_ < kMinCapacity) ? kMinCapacity : capacity_;
+    while (new_cap < required_capacity) {
+        if (new_cap > std::numeric_limits<size_t>::max() / 2) {
+            new_cap = required_capacity;
+            break;
+        }
+        new_cap *= 2;
+    }
+    void* new_mem = std::realloc(data_, new_cap);
+    if (new_mem == nullptr) {
+        std::abort();
+    }
+    data_ = static_cast<uint8_t*>(new_mem);
+    note_capacity(capacity_, new_cap);
+    capacity_ = new_cap;
+}
+
+void CommandEncoder::write_packet_with_tail(
+    GpuOpcode opcode,
+    const void* head,
+    uint32_t head_bytes,
+    const void* tail,
+    uint32_t tail_bytes) {
+    const uint32_t safe_head_bytes = (head != nullptr) ? head_bytes : 0u;
+    const uint32_t safe_tail_bytes = (tail != nullptr) ? tail_bytes : 0u;
+    if (safe_head_bytes > std::numeric_limits<uint32_t>::max() - safe_tail_bytes) {
+        return;
+    }
+    const uint32_t payload_bytes = safe_head_bytes + safe_tail_bytes;
+    if (static_cast<size_t>(payload_bytes) >
+        std::numeric_limits<size_t>::max() - sizeof(GpuPacketHeader)) {
+        std::abort();
+    }
+
+    const GpuPacketHeader header{
+        static_cast<uint16_t>(opcode),
+        0,
+        payload_bytes,
+    };
+
+    const size_t total_bytes = sizeof(GpuPacketHeader) + static_cast<size_t>(payload_bytes);
+    uint8_t* dst = reserve_append(total_bytes);
+    std::memcpy(dst, &header, sizeof(GpuPacketHeader));
+    if (safe_head_bytes > 0) {
+        std::memcpy(dst + sizeof(GpuPacketHeader), head, safe_head_bytes);
+    }
+    if (safe_tail_bytes > 0) {
+        std::memcpy(
+            dst + sizeof(GpuPacketHeader) + safe_head_bytes,
+            tail,
+            safe_tail_bytes);
+    }
+}
+
+void CommandEncoder::nop_padded(uint32_t payload_bytes) {
+    if (static_cast<size_t>(payload_bytes) >
+        std::numeric_limits<size_t>::max() - sizeof(GpuPacketHeader)) {
+        std::abort();
+    }
+    const GpuPacketHeader header{
+        static_cast<uint16_t>(GpuOpcode::Nop),
+        0,
+        payload_bytes,
+    };
+    const size_t total_bytes = sizeof(GpuPacketHeader) + static_cast<size_t>(payload_bytes);
+    uint8_t* dst = reserve_append(total_bytes);
+    std::memcpy(dst, &header, sizeof(GpuPacketHeader));
+    if (payload_bytes > 0) {
+        std::memset(dst + sizeof(GpuPacketHeader), 0, payload_bytes);
+    }
+}
+
+void CommandEncoder::create_shader_module(
+    uint32_t id,
+    GpuShaderStage stage,
+    std::string_view wgsl_code) {
+    if (wgsl_code.size() > std::numeric_limits<uint32_t>::max()) {
+        return;
+    }
+    const auto code_len = static_cast<uint32_t>(wgsl_code.size());
+    const GpuCreateShaderModulePayload payload{
+        id,
+        static_cast<uint32_t>(stage),
+        code_len,
+        0u,
+    };
+    emit_pod_with_tail(GpuOpcode::CreateShaderModule, payload, wgsl_code.data(), code_len);
+}
+
+void CommandEncoder::create_render_pipeline(
+    uint32_t id,
+    uint32_t vs_shader_id,
+    uint32_t fs_shader_id,
+    uint32_t vertex_stride,
+    GpuPrimitiveTopology topology,
+    uint32_t flags) {
+    const GpuCreateRenderPipelinePayload payload{
+        id,
+        vs_shader_id,
+        fs_shader_id,
+        vertex_stride,
+        static_cast<uint32_t>(topology),
+        flags,
+    };
+    write_pod_packet(GpuOpcode::CreateRenderPipeline, payload);
+}
+
+void CommandEncoder::create_texture(
+    uint32_t id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t depth_or_layers,
+    uint32_t mip_levels,
+    GpuTextureFormat format,
+    uint32_t usage_flags,
+    GpuTextureDimension dimension) {
+    const GpuCreateTexturePayload payload{
+        id,
+        width,
+        height,
+        depth_or_layers,
+        mip_levels,
+        static_cast<uint32_t>(format),
+        usage_flags,
+        static_cast<uint32_t>(dimension),
+    };
+    write_pod_packet(GpuOpcode::CreateTexture, payload);
+}
+
+void CommandEncoder::write_texture(
+    uint32_t texture_id,
+    uint32_t mip_level,
+    uint32_t origin_x,
+    uint32_t origin_y,
+    uint32_t origin_z,
+    uint32_t width,
+    uint32_t height,
+    uint32_t depth_or_layers,
+    uint32_t bytes_per_row,
+    uint32_t rows_per_image,
+    const void* data,
+    uint32_t data_len) {
+    const uint32_t actual_len = (data != nullptr) ? data_len : 0u;
+    const GpuWriteTexturePayload payload{
+        texture_id,
+        mip_level,
+        origin_x,
+        origin_y,
+        origin_z,
+        width,
+        height,
+        depth_or_layers,
+        bytes_per_row,
+        rows_per_image,
+        actual_len,
+        0u,
+    };
+    emit_pod_with_tail(GpuOpcode::WriteTexture, payload, data, actual_len);
+}
+
+void CommandEncoder::create_sampler(
+    uint32_t id,
+    GpuAddressMode address_u,
+    GpuAddressMode address_v,
+    GpuAddressMode address_w,
+    GpuFilterMode mag_filter,
+    GpuFilterMode min_filter,
+    GpuFilterMode mipmap_filter,
+    uint32_t max_anisotropy) {
+    const GpuCreateSamplerPayload payload{
+        id,
+        static_cast<uint32_t>(address_u),
+        static_cast<uint32_t>(address_v),
+        static_cast<uint32_t>(address_w),
+        static_cast<uint32_t>(mag_filter),
+        static_cast<uint32_t>(min_filter),
+        static_cast<uint32_t>(mipmap_filter),
+        max_anisotropy,
+    };
+    write_pod_packet(GpuOpcode::CreateSampler, payload);
+}
+
+void CommandEncoder::create_bind_group(
+    uint32_t id,
+    uint32_t pipeline_id,
+    uint32_t group_index,
+    const GpuBindGroupEntry* entries,
+    uint32_t entry_count) {
+    const uint32_t actual_count = (entries != nullptr) ? entry_count : 0u;
+    if (actual_count > std::numeric_limits<uint32_t>::max() / sizeof(GpuBindGroupEntry)) {
+        return;
+    }
+    const GpuCreateBindGroupPayload payload{
+        id,
+        pipeline_id,
+        group_index,
+        actual_count,
+    };
+    const uint32_t tail_bytes = actual_count * static_cast<uint32_t>(sizeof(GpuBindGroupEntry));
+    emit_pod_with_tail(GpuOpcode::CreateBindGroup, payload, entries, tail_bytes);
+}
+
+void CommandEncoder::emit_packet(
+    GpuOpcode opcode,
+    const void* head,
+    uint32_t head_bytes,
+    const void* tail,
+    uint32_t tail_bytes) {
+    write_packet_with_tail(opcode, head, head_bytes, tail, tail_bytes);
+}
+
+}  // namespace playgta6::gpu

@@ -1,0 +1,1756 @@
+<!doctype html>
+<html lang="en" data-astryx-theme="astryx" data-astryx-scheme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>playgta6web</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20viewBox=%270%200%2032%2032%27%3E%3Crect%20width=%2732%27%20height=%2732%27%20rx=%278%27%20fill=%27%23111112%27/%3E%3Cpath%20d=%27M8%209l5.5%2014L19%209%27%20fill=%27none%27%20stroke=%27%23dfe2e5%27%20stroke-width=%272.75%27%20stroke-linecap=%27round%27%20stroke-linejoin=%27round%27/%3E%3Cpolygon%20points=%2721.5,9.5%2026.5,16%2021.5,22.5%27%20fill=%27%236d9cfe%27/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./ui/overlay.css" />
+  <style>
+    html,
+    body {
+      background: #000;
+    }
+    #viewport {
+      position: fixed;
+      inset: 0;
+      margin: auto;
+      width: min(100vw, calc(100vh * 16 / 9));
+      height: min(100vh, calc(100vw * 9 / 16));
+      max-width: 100vw;
+      max-height: 100vh;
+      aspect-ratio: 16 / 9;
+      object-fit: contain;
+      background: #000;
+      transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    #viewport[data-boot-state="loading"] {
+      opacity: 0;
+    }
+    #viewport[data-boot-state="presenting"],
+    #viewport[data-boot-state="visible"] {
+      opacity: 1;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #viewport {
+        transition: none;
+      }
+    }
+    #hud[hidden],
+    #scripted-input-badge[hidden],
+    #stale-build-badge[hidden] {
+      display: none !important;
+    }
+    #stale-build-badge {
+      flex-shrink: 0;
+      background: rgba(245, 158, 11, 0.24);
+      color: #fbbf24;
+      box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.55);
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      cursor: help;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+  <div id="splash-overlay-root"></div>
+
+  <div id="hud" class="astryx-card" data-hud-visible="true" role="region" aria-label="playgta6web diagnostics HUD">
+    <!-- Section 1: Header Bar -->
+    <div class="hud-header">
+      <div class="hud-title-group">
+        <span id="hud-status-dot" class="astryx-status-dot" data-level="info" aria-hidden="true"></span>
+        <span class="hud-brand">playgta6web</span>
+        <span
+          id="boot-mode-badge"
+          class="astryx-badge"
+          data-boot-mode="idle"
+          data-state="info"
+          role="status"
+          aria-live="polite"
+          aria-label="Boot mode: Idle"
+          title="Idle"
+        >Idle</span>
+        <span
+          id="stale-build-badge"
+          class="astryx-badge"
+          data-stale="false"
+          data-state="warn"
+          role="status"
+          aria-live="polite"
+          aria-label="Build artifacts up to date"
+          aria-hidden="true"
+          hidden
+        >STALE BUILD</span>
+        <span class="hud-pill-meta" aria-hidden="true">
+          <span class="hud-pill-sep">·</span>
+          <span id="hud-pill-fps">0 fps</span>
+        </span>
+      </div>
+      <div class="hud-actions">
+        <button id="hud-toggle" class="astryx-button" data-variant="ghost" data-size="xs" type="button" title="Collapse HUD (F9) · Hide HUD (F3)">Hide</button>
+      </div>
+    </div>
+
+    <div id="hud-body">
+      <!-- Conditional Banners (hidden unless required capability is missing or GPU error occurs) -->
+      <div id="hud-capability-banner" class="astryx-banner" data-status="error" role="alert" hidden>
+        <span id="hud-capability-banner-text" class="astryx-banner-text"></span>
+      </div>
+      <div id="hud-validation-banner" class="astryx-banner" data-status="error" role="alert" hidden>
+        <span id="hud-validation-latest" class="astryx-banner-text">None</span>
+      </div>
+
+      <!-- Section 2: Boot Progress Row -->
+      <section class="hud-boot-section" aria-label="Boot progress">
+        <div class="hud-boot-meta">
+          <div class="hud-boot-stage-group">
+            <span id="hud-boot-stage">BOOTING</span>
+            <span id="hud-status">Booting...</span>
+          </div>
+          <span id="hud-boot-elapsed">0.0s</span>
+        </div>
+        <div
+          id="hud-boot-progress-bar"
+          class="astryx-progress-bar-track"
+          role="progressbar"
+          aria-label="Boot progress"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow="0"
+        >
+          <div id="hud-boot-progress-fill" class="astryx-progress-bar-fill"></div>
+        </div>
+        <div
+          id="side-module-status"
+          class="hud-side-modules"
+          data-loaded="0"
+          data-total="0"
+          role="status"
+          aria-live="polite"
+        >No split modules</div>
+        <span
+          id="scripted-input-badge"
+          class="astryx-badge"
+          data-active="false"
+          data-preset=""
+          role="status"
+          aria-live="polite"
+          aria-hidden="true"
+          hidden
+        ></span>
+      </section>
+
+      <!-- Section 3: Compact 3-Metric Row -->
+      <section class="hud-metrics-strip" aria-label="Key telemetry">
+        <div class="hud-metric-cell">
+          <span class="hud-metric-label">Frames</span>
+          <span id="metric-frames" class="hud-metric-value">0</span>
+        </div>
+        <div class="hud-metric-cell">
+          <span class="hud-metric-label">FPS</span>
+          <span id="metric-fps" class="hud-metric-value">--</span>
+        </div>
+        <div class="hud-metric-cell">
+          <span class="hud-metric-label">GPU Errors</span>
+          <span
+            id="gpu-validation-errors"
+            class="hud-metric-value hud-gpu-errors"
+            data-count="0"
+            data-state="ok"
+            role="status"
+            aria-live="polite"
+            title="0 WebGPU validation errors"
+            aria-label="0 WebGPU validation errors"
+          >0</span>
+        </div>
+      </section>
+
+      <!-- Section 4: Primary Actions + Compact Collapsible Log -->
+      <div class="hud-primary-actions" aria-label="Primary actions">
+        <button id="btn-restart-session" class="astryx-button" data-variant="primary" type="button">Restart</button>
+        <button id="btn-export-crash" class="astryx-button" data-variant="secondary" type="button">Export Report</button>
+      </div>
+
+      <details id="hud-log-disclosure" class="astryx-collapsible">
+        <summary class="astryx-collapsible-trigger">
+          <span class="astryx-collapsible-title">
+            <span>Log</span>
+            <span id="hud-log-count" class="astryx-collapsible-count">0</span>
+          </span>
+          <span class="astryx-collapsible-trailing">
+            <button id="hud-clear-log" class="astryx-button" data-variant="ghost" data-size="xs" type="button">Clear</button>
+            <svg class="astryx-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </summary>
+        <div class="astryx-collapsible-content">
+          <div id="hud-log" role="log" aria-live="polite"></div>
+        </div>
+      </details>
+
+      <!-- Collapsed Astryx Disclosure: Diagnostics & Tools (closed by default) -->
+      <details id="hud-diagnostics-disclosure" class="astryx-collapsible">
+        <summary class="astryx-collapsible-trigger">
+          <span class="astryx-collapsible-title">Diagnostics &amp; Tools</span>
+          <span class="astryx-collapsible-trailing">
+            <svg class="astryx-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </summary>
+
+        <div class="astryx-collapsible-content">
+          <section class="diag-group" aria-label="Browser capabilities">
+            <div class="diag-group-head">
+              <span>Capabilities</span>
+            </div>
+            <div class="badge-grid">
+              <span id="cap-coi" class="astryx-badge" data-state="warn"><span class="astryx-badge-dot"></span>COI / SAB</span>
+              <span id="cap-webgpu" class="astryx-badge" data-state="warn"><span class="astryx-badge-dot"></span>WebGPU</span>
+              <span id="cap-wasm64" class="astryx-badge" data-state="warn"><span class="astryx-badge-dot"></span>Wasm64</span>
+              <span id="cap-opfs" class="astryx-badge" data-state="warn"><span class="astryx-badge-dot"></span>OPFS</span>
+              <span id="cap-gamepad" class="astryx-badge" data-state="warn"><span class="astryx-badge-dot"></span>Gamepad</span>
+            </div>
+          </section>
+
+          <section class="diag-group" aria-label="Server readiness">
+            <div class="diag-group-head">
+              <span>Server Readiness</span>
+              <button id="hud-refresh-status" class="astryx-button" data-variant="ghost" data-size="xs" type="button">Refresh</button>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row">
+                <span class="kv-label">Manifest</span>
+                <span id="srv-manifest" class="kv-value" data-state="warn">Checking...</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Bootset</span>
+                <span id="srv-bootset" class="kv-value" data-state="warn">Checking...</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Wasm Binary</span>
+                <span id="srv-wasm" class="kv-value" data-state="warn">Checking...</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Shader Packs</span>
+                <span id="srv-shaders" class="kv-value" data-state="warn">--</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="diag-group" aria-label="Runtime telemetry">
+            <div class="diag-group-head">
+              <span>Telemetry</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row">
+                <span class="kv-label">GPU Packets</span>
+                <span id="metric-gpu-packets" class="kv-value">0</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">OPFS Cache Hits</span>
+                <span id="metric-opfs-hits" class="kv-value">0</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Pointer Lock</span>
+                <span id="metric-pointer-lock" class="kv-value">Unlocked</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Gamepad</span>
+                <span id="metric-gamepad" class="kv-value">None</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Shader Hit Rate</span>
+                <span id="metric-shader-hit-rate" class="kv-value">-</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">GPU Compat</span>
+                <span id="metric-gpu-compat" class="kv-value">-</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">HTTPFS / Cache</span>
+                <span id="metric-httpfs-summary" class="kv-value">-</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="diag-group" aria-label="Controls and tools">
+            <div class="diag-group-head">
+              <span>Controls</span>
+            </div>
+            <div class="controls-grid">
+              <button id="btn-smoke-demo" class="astryx-button" data-variant="secondary" data-size="xs" type="button" aria-pressed="false">Smoke Demo</button>
+              <button id="btn-pointer-lock" class="astryx-button" data-variant="secondary" data-size="xs" type="button" data-locked="false" aria-pressed="false" title="Toggle 3D camera Pointer Lock (click viewport or press Esc to release)">Lock Mouse</button>
+              <button id="btn-record-trace" class="astryx-button" data-variant="secondary" data-size="xs" type="button" data-recording="false" aria-pressed="false">Record Trace</button>
+              <button id="btn-export-trace" class="astryx-button" data-variant="secondary" data-size="xs" type="button">Export .pg6trace</button>
+              <button id="btn-clear-cache" class="astryx-button" data-variant="secondary" data-size="xs" type="button">Clear Cache</button>
+              <button id="btn-export-saves" class="astryx-button" data-variant="secondary" data-size="xs" type="button">Export Saves</button>
+              <button id="btn-export-missing-shaders" class="astryx-button" data-variant="secondary" data-size="xs" type="button">Missing Shaders</button>
+            </div>
+            <div class="control-row">
+              <label class="kv-label" for="select-input-profile">Input Profile</label>
+              <select id="select-input-profile" class="astryx-select" aria-label="Input Profile"></select>
+            </div>
+          </section>
+
+          <section class="diag-group" aria-label="GPU boot and shaders">
+            <div class="diag-group-head">
+              <span>GPU Boot &amp; Shaders</span>
+            </div>
+            <div id="gpu-boot-panel-root" class="gpu-boot-panel-slot"></div>
+          </section>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <script src="./runtime/pgim_preloader.js"></script>
+  <script src="./ui/splash_overlay.js"></script>
+  <script src="./ui/gpu_boot_panel.js"></script>
+  <script src="./runtime/boot_orchestrator.js"></script>
+  <script type="module">
+    import { bootstrapPlayGta6App } from './app_bootstrap.js';
+    import { HudController } from './ui/hud_controller.js';
+
+    const canvas = document.getElementById('viewport');
+    const splashOverlayRoot = document.getElementById('splash-overlay-root');
+    const gpuBootPanelRoot = document.getElementById('gpu-boot-panel-root');
+    const hudEl = document.getElementById('hud');
+    const statusDotEl = document.getElementById('hud-status-dot');
+    const bootModeBadgeEl = document.getElementById('boot-mode-badge');
+    const staleBuildBadgeEl = document.getElementById('stale-build-badge');
+    const sideModuleStatusEl = document.getElementById('side-module-status');
+    const scriptedInputBadgeEl = document.getElementById('scripted-input-badge');
+    const gpuValidationErrorsEl = document.getElementById('gpu-validation-errors');
+    const statusEl = document.getElementById('hud-status');
+    const pillFpsEl = document.getElementById('hud-pill-fps');
+    const toggleBtn = document.getElementById('hud-toggle');
+    const refreshStatusBtn = document.getElementById('hud-refresh-status');
+    const clearLogBtn = document.getElementById('hud-clear-log');
+    const logEl = document.getElementById('hud-log');
+    const logCountEl = document.getElementById('hud-log-count');
+
+    const capabilityBannerEl = document.getElementById('hud-capability-banner');
+    const capabilityBannerTextEl = document.getElementById('hud-capability-banner-text');
+    const validationBannerEl = document.getElementById('hud-validation-banner');
+    const validationLatestEl = document.getElementById('hud-validation-latest');
+
+    const bootStageEl = document.getElementById('hud-boot-stage');
+    const bootElapsedEl = document.getElementById('hud-boot-elapsed');
+    const bootProgressBarEl = document.getElementById('hud-boot-progress-bar');
+    const bootProgressFillEl = document.getElementById('hud-boot-progress-fill');
+
+    const smokeDemoBtn = document.getElementById('btn-smoke-demo');
+    const pointerLockBtn = document.getElementById('btn-pointer-lock');
+    const restartBtn = document.getElementById('btn-restart-session');
+    const recordTraceBtn = document.getElementById('btn-record-trace');
+    const exportTraceBtn = document.getElementById('btn-export-trace');
+    const clearCacheBtn = document.getElementById('btn-clear-cache');
+    const exportSavesBtn = document.getElementById('btn-export-saves');
+    const exportCrashBtn = document.getElementById('btn-export-crash');
+    const exportMissingShadersBtn = document.getElementById('btn-export-missing-shaders');
+    const profileSelect = document.getElementById('select-input-profile');
+
+    const capEls = {
+      coi: document.getElementById('cap-coi'),
+      webgpu: document.getElementById('cap-webgpu'),
+      wasm64: document.getElementById('cap-wasm64'),
+      opfs: document.getElementById('cap-opfs'),
+      gamepad: document.getElementById('cap-gamepad'),
+    };
+
+    const srvEls = {
+      manifest: document.getElementById('srv-manifest'),
+      bootset: document.getElementById('srv-bootset'),
+      wasm: document.getElementById('srv-wasm'),
+      shaders: document.getElementById('srv-shaders'),
+    };
+
+    const metricEls = {
+      frames: document.getElementById('metric-frames'),
+      fps: document.getElementById('metric-fps'),
+      gpuPackets: document.getElementById('metric-gpu-packets'),
+      opfsCacheHits: document.getElementById('metric-opfs-hits'),
+      pointerLock: document.getElementById('metric-pointer-lock'),
+      gamepad: document.getElementById('metric-gamepad'),
+      shaderHitRate: document.getElementById('metric-shader-hit-rate'),
+      gpuCompat: document.getElementById('metric-gpu-compat'),
+      httpfsSummary: document.getElementById('metric-httpfs-summary'),
+    };
+
+    const MAX_LOG_LINES = 200;
+    const WEBGPU_FRAME_LOG_RE = /^WebGPU\s+frame\s+#(\d+)\s+presented$/i;
+    const WEBGPU_FRAME_LOG_MILESTONES = new Set([1, 10, 60]);
+    const WEBGPU_FRAME_LOG_INTERVAL_FRAMES = 300;
+    const WEBGPU_FRAME_LOG_INTERVAL_MS = 10000;
+    let lastLoggedWebGpuFrame = 0;
+    let lastLoggedWebGpuFrameAtMs = -Infinity;
+    const SCRIPTED_INPUT_PRESET_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+    const SAFE_SWAPCHAIN_FORMAT_RE = /^[a-z0-9-]{1,32}$/i;
+    const GPU_BOOT_TELEMETRY_KEYS = Object.freeze([
+      'bootSummary',
+      'missingShaders',
+      'fallbackStats',
+      'frameStats',
+      'compatStats',
+      'gpuCompatStats',
+      'compat',
+      'gpu',
+      'renderStateStats',
+      'textureStats',
+      'swapchainStats',
+      'swapchain',
+      'bindGroupKindMismatches',
+      'autoLayoutFallbacks',
+      'bc3dFallbacks',
+      'bc3dFallbackUploadsSkipped',
+      'swapchainFormat',
+      'usesBlitFallback',
+      'blitCount',
+      'ioStats',
+      'httpfsStats',
+      'httpfs',
+      'io',
+      'pgimFullFetches',
+      'slabCacheHits',
+      'slabCacheMisses',
+      'syncFastPathHits',
+    ]);
+    const recentValidationEventKeys = new Set();
+    const MAX_VALIDATION_DEDUPE_KEYS = 64;
+    const bootStartedAt = typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+    let bootCompleted = false;
+    let hudVisible = true;
+    let inSetHudVisible = false;
+    let currentScriptedInputPreset = null;
+    let lastServerStaleStatus = null;
+
+    function sanitizeScriptedInputPreset(raw) {
+      if (typeof raw !== 'string') return null;
+      const trimmed = raw.trim();
+      if (!trimmed || /[\x00-\x1F\x7F]/.test(trimmed)) return null;
+      return SCRIPTED_INPUT_PRESET_RE.test(trimmed) ? trimmed : null;
+    }
+
+    function isEditableEventTarget(target) {
+      if (!target || typeof target !== 'object') return false;
+      const tagName = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : '';
+      if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
+        return true;
+      }
+      if (target.isContentEditable === true) return true;
+      if (typeof target.getAttribute === 'function') {
+        try {
+          const ce = target.getAttribute('contenteditable');
+          if (ce !== null && ce !== undefined && String(ce).toLowerCase() !== 'false') {
+            return true;
+          }
+        } catch {
+          // Ignore mock getAttribute errors.
+        }
+      }
+      if (typeof target.contentEditable === 'string') {
+        const ce = target.contentEditable.toLowerCase();
+        if (ce === 'true' || ce === 'plaintext-only') return true;
+      }
+      return false;
+    }
+
+    function parseHudQueryOptions(search = typeof location !== 'undefined' && location ? location.search : '') {
+      let hudVisibleResult = true;
+      let inputScript = null;
+      if (typeof search !== 'string' || search.length === 0) {
+        return { hudVisible: hudVisibleResult, inputScript };
+      }
+      try {
+        const query = search.startsWith('?') ? search.slice(1) : search;
+        const params = new URLSearchParams(query);
+        const getInsensitive = (name) => {
+          if (params.has(name)) return params.get(name);
+          const lower = name.toLowerCase();
+          for (const [k, v] of params.entries()) {
+            if (k.toLowerCase() === lower) return v;
+          }
+          return null;
+        };
+
+        const rawHud = getInsensitive('hud');
+        if (typeof rawHud === 'string') {
+          const v = rawHud.trim().toLowerCase();
+          if (v === '0' || v === 'false' || v === 'no' || v === 'off' || v === 'hidden') {
+            hudVisibleResult = false;
+          } else if (v === '1' || v === 'true' || v === 'yes' || v === 'on' || v === 'visible') {
+            hudVisibleResult = true;
+          }
+        }
+
+        const rawHideHud = getInsensitive('hideHud') ?? getInsensitive('hide_hud');
+        if (typeof rawHideHud === 'string') {
+          const v = rawHideHud.trim().toLowerCase();
+          if (v === '1' || v === 'true' || v === 'yes' || v === 'on') {
+            hudVisibleResult = false;
+          } else if (v === '0' || v === 'false' || v === 'no' || v === 'off') {
+            hudVisibleResult = true;
+          }
+        }
+
+        inputScript = sanitizeScriptedInputPreset(getInsensitive('inputScript'));
+      } catch {
+        // Ignore malformed query strings cleanly.
+      }
+      return { hudVisible: hudVisibleResult, inputScript };
+    }
+
+    function applyHudVisibilityDom(visible) {
+      hudVisible = Boolean(visible);
+      if (!hudEl) return hudVisible;
+      const hidden = !hudVisible;
+      hudEl.hidden = hidden;
+      hudEl.setAttribute('aria-hidden', hidden ? 'true' : 'false');
+      hudEl.dataset.hudVisible = hudVisible ? 'true' : 'false';
+      if (hudEl.style) {
+        hudEl.style.display = hidden ? 'none' : '';
+      }
+      return hudVisible;
+    }
+
+    function setHudVisible(visible) {
+      const next = Boolean(visible);
+      applyHudVisibilityDom(next);
+      if (inSetHudVisible) {
+        return hudVisible;
+      }
+      inSetHudVisible = true;
+      try {
+        if (
+          activeHudController &&
+          typeof activeHudController.setVisible === 'function' &&
+          typeof activeHudController.isVisible === 'function' &&
+          activeHudController.isVisible() !== next
+        ) {
+          activeHudController.setVisible(next);
+        }
+      } finally {
+        inSetHudVisible = false;
+      }
+      return hudVisible;
+    }
+
+    function toggleHudVisible() {
+      if (activeHudController && typeof activeHudController.toggleVisible === 'function') {
+        return activeHudController.toggleVisible();
+      }
+      return setHudVisible(!hudVisible);
+    }
+
+    function updateScriptedInputDisplay(presetOrNull, opts = {}) {
+      const sanitized = sanitizeScriptedInputPreset(presetOrNull);
+      currentScriptedInputPreset = sanitized;
+      if (activeHudController && typeof activeHudController.setScriptedInputStatus === 'function') {
+        return activeHudController.setScriptedInputStatus(sanitized, {
+          updateHudStatus: false,
+          ...opts,
+        });
+      }
+      if (!scriptedInputBadgeEl) return sanitized;
+      if (sanitized) {
+        const label = `Scripted input: ${sanitized}`;
+        scriptedInputBadgeEl.hidden = false;
+        scriptedInputBadgeEl.setAttribute('aria-hidden', 'false');
+        scriptedInputBadgeEl.textContent = label;
+        scriptedInputBadgeEl.dataset.preset = sanitized;
+        scriptedInputBadgeEl.dataset.active = 'true';
+        scriptedInputBadgeEl.dataset.state = 'info';
+        scriptedInputBadgeEl.title = label;
+      } else {
+        scriptedInputBadgeEl.hidden = true;
+        scriptedInputBadgeEl.setAttribute('aria-hidden', 'true');
+        scriptedInputBadgeEl.textContent = '';
+        scriptedInputBadgeEl.dataset.preset = '';
+        scriptedInputBadgeEl.dataset.active = 'false';
+        scriptedInputBadgeEl.dataset.state = '';
+        scriptedInputBadgeEl.title = '';
+      }
+      return sanitized;
+    }
+
+    function updateStaleBuildDisplay(statusOrWarning) {
+      lastServerStaleStatus = statusOrWarning ?? null;
+      if (activeHudController && typeof activeHudController.setStaleBuildStatus === 'function') {
+        return activeHudController.setStaleBuildStatus(statusOrWarning);
+      }
+      if (!staleBuildBadgeEl) return null;
+      let warning = null;
+      if (typeof statusOrWarning === 'string') {
+        const cleaned = statusOrWarning.trim();
+        if (cleaned.length > 0) warning = cleaned;
+      } else if (statusOrWarning && typeof statusOrWarning === 'object') {
+        const parts = [];
+        if (typeof statusOrWarning.wasmStaleWarning === 'string' && statusOrWarning.wasmStaleWarning.trim()) {
+          parts.push(statusOrWarning.wasmStaleWarning.trim());
+        }
+        if (typeof statusOrWarning.shaderPackStaleWarning === 'string' && statusOrWarning.shaderPackStaleWarning.trim()) {
+          parts.push(statusOrWarning.shaderPackStaleWarning.trim());
+        }
+        if (parts.length > 0) {
+          warning = parts.join('\n');
+        }
+      }
+      if (warning) {
+        staleBuildBadgeEl.hidden = false;
+        staleBuildBadgeEl.setAttribute('aria-hidden', 'false');
+        staleBuildBadgeEl.setAttribute('aria-label', `Stale build: ${warning}`);
+        staleBuildBadgeEl.textContent = 'STALE BUILD';
+        staleBuildBadgeEl.dataset.stale = 'true';
+        staleBuildBadgeEl.dataset.state = 'warn';
+        staleBuildBadgeEl.title = warning;
+      } else {
+        staleBuildBadgeEl.hidden = true;
+        staleBuildBadgeEl.setAttribute('aria-hidden', 'true');
+        staleBuildBadgeEl.setAttribute('aria-label', 'Build artifacts up to date');
+        staleBuildBadgeEl.textContent = 'STALE BUILD';
+        staleBuildBadgeEl.dataset.stale = 'false';
+        staleBuildBadgeEl.dataset.state = 'warn';
+        staleBuildBadgeEl.title = '';
+      }
+      return { stale: Boolean(warning), warning };
+    }
+
+    function toNonNegativeCount(value) {
+      if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
+        return null;
+      }
+      const n = typeof value === 'number' ? value : Number(value);
+      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+    }
+
+    function buildGpuBootTelemetryPayload(source) {
+      if (!source || typeof source !== 'object') return null;
+      const payload = {};
+      let hasAny = false;
+      for (let i = 0; i < GPU_BOOT_TELEMETRY_KEYS.length; i += 1) {
+        const key = GPU_BOOT_TELEMETRY_KEYS[i];
+        if (source[key] !== undefined) {
+          payload[key] = source[key];
+          hasAny = true;
+        }
+      }
+      if (!hasAny) return null;
+      if (payload.compat !== undefined && payload.compatStats === undefined) {
+        payload.compatStats = payload.compat;
+      }
+      if (payload.httpfs !== undefined && payload.httpfsStats === undefined) {
+        payload.httpfsStats = payload.httpfs;
+      }
+      return payload;
+    }
+
+    function updateDiagnosticsTelemetrySummary(source, panelState = null) {
+      const src = source && typeof source === 'object' ? source : {};
+      const state = panelState && typeof panelState === 'object' ? panelState : null;
+
+      // 1. Shader Hit Rate summary slot
+      if (metricEls.shaderHitRate && (src.fallbackStats !== undefined || state?.fallbackStats)) {
+        const fb = state?.fallbackStats || src.fallbackStats;
+        if (fb && typeof fb === 'object') {
+          const total = toNonNegativeCount(fb.totalLookups) ??
+            ((toNonNegativeCount(fb.packHits) ?? 0) +
+              (toNonNegativeCount(fb.fallbackHits) ?? 0) +
+              (toNonNegativeCount(fb.builtinHits) ?? 0));
+          const packHits = toNonNegativeCount(fb.packHits) ?? 0;
+          const rawPct = typeof fb.hitRatePct === 'number' && Number.isFinite(fb.hitRatePct)
+            ? Math.max(0, Math.min(100, fb.hitRatePct))
+            : total > 0
+              ? (packHits / total) * 100
+              : null;
+          if (rawPct !== null && (total > 0 || fb.hitRatePct !== undefined)) {
+            const pctText = `${rawPct.toFixed(1)}%`;
+            const display = total > 0 ? `${pctText} (${packHits}/${total})` : pctText;
+            const tone = rawPct >= 80 ? 'ok' : rawPct > 0 ? 'warn' : 'info';
+            setValue(metricEls.shaderHitRate, display, tone);
+          }
+        }
+      }
+
+      // 2. GPU Compat / Swapchain summary slot
+      const hasCompatInput =
+        src.compatStats !== undefined ||
+        src.gpuCompatStats !== undefined ||
+        src.compat !== undefined ||
+        src.gpu !== undefined ||
+        src.renderStateStats !== undefined ||
+        src.textureStats !== undefined ||
+        src.swapchainStats !== undefined ||
+        src.swapchain !== undefined ||
+        src.bindGroupKindMismatches !== undefined ||
+        src.autoLayoutFallbacks !== undefined ||
+        src.bc3dFallbacks !== undefined ||
+        src.bc3dFallbackUploadsSkipped !== undefined ||
+        src.swapchainFormat !== undefined ||
+        src.usesBlitFallback !== undefined ||
+        src.blitCount !== undefined;
+      if (metricEls.gpuCompat && hasCompatInput) {
+        const compatObj =
+          (state && state.compatStats) ||
+          (src.compatStats && typeof src.compatStats === 'object' ? src.compatStats : null) ||
+          (src.gpuCompatStats && typeof src.gpuCompatStats === 'object' ? src.gpuCompatStats : null) ||
+          (src.compat && typeof src.compat === 'object' ? src.compat : null) ||
+          (src.gpu && typeof src.gpu === 'object' ? src.gpu : null) ||
+          {};
+        const swapObj =
+          (src.swapchainStats && typeof src.swapchainStats === 'object' ? src.swapchainStats : null) ||
+          (src.swapchain && typeof src.swapchain === 'object' ? src.swapchain : null) ||
+          {};
+        const rsObj = src.renderStateStats && typeof src.renderStateStats === 'object' ? src.renderStateStats : {};
+        const texObj = src.textureStats && typeof src.textureStats === 'object' ? src.textureStats : {};
+
+        const rawFmt =
+          compatObj.swapchainFormat ??
+          src.swapchainFormat ??
+          swapObj.swapchainFormat ??
+          swapObj.streamFormat ??
+          swapObj.format ??
+          null;
+        const cleanFmt =
+          typeof rawFmt === 'string' && SAFE_SWAPCHAIN_FORMAT_RE.test(rawFmt.trim())
+            ? rawFmt.trim().toLowerCase()
+            : null;
+        const usesBlit = Boolean(compatObj.usesBlitFallback ?? src.usesBlitFallback ?? swapObj.usesBlitFallback);
+        const blitCount = toNonNegativeCount(compatObj.blitCount ?? src.blitCount ?? swapObj.blitCount) ?? 0;
+        const mismatches =
+          toNonNegativeCount(
+            compatObj.bindGroupKindMismatches ?? src.bindGroupKindMismatches ?? rsObj.bindGroupKindMismatches
+          ) ?? 0;
+        const autoLayout =
+          toNonNegativeCount(
+            compatObj.autoLayoutFallbacks ?? src.autoLayoutFallbacks ?? rsObj.autoLayoutFallbacks
+          ) ?? 0;
+        const bc3d =
+          toNonNegativeCount(compatObj.bc3dFallbacks ?? src.bc3dFallbacks ?? texObj.bc3dFallbacks) ?? 0;
+        const totalFallbacks = mismatches + autoLayout + bc3d;
+
+        const parts = [];
+        if (cleanFmt) parts.push(cleanFmt);
+        if (usesBlit || blitCount > 0) {
+          parts.push(usesBlit ? `Blit (${blitCount})` : `Direct (${blitCount})`);
+        } else if (cleanFmt) {
+          parts.push('Direct');
+        }
+        if (totalFallbacks > 0) {
+          parts.push(`${totalFallbacks} fb`);
+        } else if (parts.length === 0) {
+          parts.push('0 fb');
+        }
+        const tone = mismatches > 0 || usesBlit || bc3d > 0 ? 'warn' : 'ok';
+        setValue(metricEls.gpuCompat, parts.join(' · '), tone);
+      }
+
+      // 3. HTTPFS / Cache summary slot
+      const hasIoInput =
+        src.ioStats !== undefined ||
+        src.httpfsStats !== undefined ||
+        src.httpfs !== undefined ||
+        src.io !== undefined ||
+        src.pgimFullFetches !== undefined ||
+        src.slabCacheHits !== undefined ||
+        src.slabCacheMisses !== undefined ||
+        src.syncFastPathHits !== undefined;
+      if (metricEls.httpfsSummary && hasIoInput) {
+        const ioObj =
+          (state && state.ioStats) ||
+          (src.ioStats && typeof src.ioStats === 'object' ? src.ioStats : null) ||
+          (src.httpfsStats && typeof src.httpfsStats === 'object' ? src.httpfsStats : null) ||
+          (src.httpfs && typeof src.httpfs === 'object' ? src.httpfs : null) ||
+          (src.io && typeof src.io === 'object' ? src.io : null) ||
+          {};
+        const pgim = toNonNegativeCount(ioObj.pgimFullFetches ?? src.pgimFullFetches) ?? 0;
+        const slabHits = toNonNegativeCount(ioObj.slabCacheHits ?? src.slabCacheHits) ?? 0;
+        const slabMisses = toNonNegativeCount(ioObj.slabCacheMisses ?? src.slabCacheMisses) ?? 0;
+        const syncFast = toNonNegativeCount(ioObj.syncFastPathHits ?? src.syncFastPathHits) ?? 0;
+        const summaryText = `PGIM ${pgim} · Slab ${slabHits}/${slabHits + slabMisses} · Fast ${syncFast}`;
+        const tone = slabHits > 0 || syncFast > 0 || pgim > 0 ? 'ok' : 'info';
+        setValue(metricEls.httpfsSummary, summaryText, tone);
+      }
+    }
+
+    function forwardGpuBootTelemetry(source) {
+      const gpuBootPayload = buildGpuBootTelemetryPayload(source);
+      if (!gpuBootPayload) return null;
+      let panelState = null;
+      if (activeHudController && typeof activeHudController.updateGpuBootTelemetry === 'function') {
+        panelState = activeHudController.updateGpuBootTelemetry(gpuBootPayload);
+        syncValidationPillTooltip(activeHudController.getValidationSummary());
+      } else if (
+        window.playgta6GpuBootPanel &&
+        typeof window.playgta6GpuBootPanel.update === 'function'
+      ) {
+        panelState = window.playgta6GpuBootPanel.update(gpuBootPayload);
+      }
+      updateDiagnosticsTelemetrySummary(gpuBootPayload, panelState);
+      return panelState;
+    }
+
+    function syncValidationPillTooltip(summary) {
+      if (!gpuValidationErrorsEl || !summary || typeof summary !== 'object') return;
+      const count = Number.isFinite(summary.count) ? Math.max(0, Math.floor(summary.count)) : 0;
+      const text =
+        typeof summary.statusText === 'string' && summary.statusText.length > 0
+          ? summary.statusText
+          : `${count} WebGPU validation error${count === 1 ? '' : 's'}`;
+      gpuValidationErrorsEl.title = text;
+      gpuValidationErrorsEl.setAttribute('aria-label', text);
+    }
+
+    function syncBootDiagnosticDisplay() {
+      if (!activeHudController) return;
+      const bootStatus = activeHudController.renderBootStatus({ updateHudStatus: false });
+      syncValidationPillTooltip(bootStatus.validation);
+    }
+
+    function updateBootModeDisplay(mode, opts = {}) {
+      if (activeHudController) {
+        const bootStatus = activeHudController.setBootMode(mode, {
+          ...opts,
+          updateHudStatus: false,
+        });
+        syncValidationPillTooltip(bootStatus.validation);
+        return;
+      }
+      if (!bootModeBadgeEl) return;
+      const raw = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+      const normalized =
+        raw === 'real-wasm64' || raw === 'wasm-guest' || raw === 'wasm64' || raw === 'wasm'
+          ? 'real-wasm64'
+          : raw === 'smoke' || raw === 'smoke-demo' || raw === 'running_smoke'
+            ? 'smoke'
+            : 'idle';
+      const meta = {
+        idle: { label: 'Idle', state: 'info' },
+        'real-wasm64': { label: 'Real Wasm64', state: 'ok' },
+        smoke: { label: 'Smoke Demo', state: 'warn' },
+      }[normalized];
+      bootModeBadgeEl.textContent = meta.label;
+      bootModeBadgeEl.dataset.bootMode = normalized;
+      bootModeBadgeEl.dataset.state = meta.state;
+      bootModeBadgeEl.title = meta.label;
+      bootModeBadgeEl.setAttribute('aria-label', `Boot mode: ${meta.label}`);
+    }
+
+    function updateSideModuleDisplay(progress) {
+      if (!progress || typeof progress !== 'object') return;
+      if (activeHudController) {
+        activeHudController.setSideModuleProgress(progress, { updateHudStatus: false });
+        syncValidationPillTooltip(activeHudController.getValidationSummary());
+        return;
+      }
+      if (!sideModuleStatusEl) return;
+      const total = Number.isFinite(progress.sideModuleCount)
+        ? Math.max(0, Math.floor(progress.sideModuleCount))
+        : Array.isArray(progress.sideModuleUrls)
+          ? progress.sideModuleUrls.length
+          : Array.isArray(progress.sideModules)
+            ? progress.sideModules.length
+            : 0;
+      const loaded = Number.isFinite(progress.loadedCount)
+        ? Math.max(0, Math.floor(progress.loadedCount))
+        : Number.isFinite(progress.loadedSideModules)
+          ? Math.max(0, Math.floor(progress.loadedSideModules))
+          : 0;
+      const clampedLoaded = total > 0 ? Math.min(loaded, total) : loaded;
+      const active = total > 0 || clampedLoaded > 0;
+      const complete = total > 0 && clampedLoaded >= total;
+      const pct = total > 0 ? Math.round((clampedLoaded / total) * 100) : 0;
+      const text = !active
+        ? 'No split modules'
+        : complete
+          ? `Side modules: ${clampedLoaded}/${total} loaded`
+          : `Side modules: ${clampedLoaded}/${total} (${pct}%)`;
+      sideModuleStatusEl.textContent = text;
+      sideModuleStatusEl.dataset.loaded = String(clampedLoaded);
+      sideModuleStatusEl.dataset.total = String(total);
+      sideModuleStatusEl.dataset.state = !active ? '' : complete ? 'ok' : 'info';
+      sideModuleStatusEl.title = text;
+    }
+
+    function recordGpuValidationErrorDisplay(payload) {
+      if (payload === null || payload === undefined) return;
+      const record =
+        payload && typeof payload === 'object'
+          ? payload.record || payload.error || payload
+          : payload;
+      const workerSeq =
+        record && typeof record === 'object' && Number.isInteger(record.workerSeq) && record.workerSeq > 0
+          ? record.workerSeq
+          : payload && typeof payload === 'object' && Number.isInteger(payload.workerSeq) && payload.workerSeq > 0
+            ? payload.workerSeq
+            : null;
+      const seq =
+        workerSeq !== null
+          ? workerSeq
+          : payload && typeof payload === 'object' && Number.isInteger(payload.seq) && payload.seq > 0
+            ? payload.seq
+            : record && typeof record === 'object' && Number.isInteger(record.seq) && record.seq > 0
+              ? record.seq
+              : null;
+      const ts =
+        payload && typeof payload === 'object' && Number.isFinite(payload.timestampMs)
+          ? payload.timestampMs
+          : record && typeof record === 'object' && Number.isFinite(record.timestampMs)
+            ? record.timestampMs
+            : null;
+      const rawMsg =
+        typeof record === 'string'
+          ? record
+          : record && typeof record === 'object' && typeof record.message === 'string'
+            ? record.message
+            : payload && typeof payload === 'object' && typeof payload.message === 'string'
+              ? payload.message
+              : '';
+      const rawType =
+        record && typeof record === 'object' && typeof (record.errorType ?? record.type) === 'string'
+          ? String(record.errorType ?? record.type).trim().toLowerCase()
+          : payload && typeof payload === 'object' && typeof payload.errorType === 'string'
+            ? payload.errorType.trim().toLowerCase()
+            : '';
+      const dedupeKey =
+        seq !== null
+          ? `s:${seq}:${ts ?? ''}:${rawType}:${rawMsg}`
+          : ts !== null && rawMsg.length > 0
+            ? `m:${ts}:${rawType}:${rawMsg}`
+            : null;
+      if (dedupeKey !== null && recentValidationEventKeys.has(dedupeKey)) {
+        if (activeHudController) {
+          syncValidationPillTooltip(activeHudController.getValidationSummary());
+        }
+        return;
+      }
+      if (dedupeKey !== null) {
+        recentValidationEventKeys.add(dedupeKey);
+        if (recentValidationEventKeys.size > MAX_VALIDATION_DEDUPE_KEYS) {
+          const oldest = recentValidationEventKeys.values().next().value;
+          if (oldest !== undefined) {
+            recentValidationEventKeys.delete(oldest);
+          }
+        }
+      }
+      if (activeHudController) {
+        activeHudController.recordValidationError(record);
+        syncValidationPillTooltip(activeHudController.getValidationSummary());
+      } else if (gpuValidationErrorsEl) {
+        const prev = Number.parseInt(gpuValidationErrorsEl.dataset.count || '0', 10) || 0;
+        const next = prev + 1;
+        gpuValidationErrorsEl.textContent = String(next);
+        gpuValidationErrorsEl.dataset.count = String(next);
+        gpuValidationErrorsEl.dataset.state = 'err';
+        syncValidationPillTooltip({ count: next });
+      }
+    }
+
+    function updateBootStatusDisplay(snapshot) {
+      if (!snapshot || typeof snapshot !== 'object') return;
+      if (
+        snapshot.sideModuleCount !== undefined ||
+        Array.isArray(snapshot.sideModuleUrls) ||
+        snapshot.loadedSideModules !== undefined ||
+        snapshot.loadedSideModuleCount !== undefined
+      ) {
+        updateSideModuleDisplay({
+          sideModuleCount: snapshot.sideModuleCount,
+          sideModules: snapshot.sideModuleUrls,
+          loadedCount: snapshot.loadedSideModules ?? snapshot.loadedSideModuleCount,
+        });
+      }
+      if (snapshot.bootMode !== undefined) {
+        updateBootModeDisplay(snapshot.bootMode, {
+          firstPresentSource: snapshot.firstPresentSource,
+        });
+      } else {
+        syncBootDiagnosticDisplay();
+      }
+    }
+
+    function formatTime() {
+      const now = new Date();
+      return now.toTimeString().slice(0, 8);
+    }
+
+    function formatElapsed(ms) {
+      const clamped = Number.isFinite(ms) && ms > 0 ? ms : 0;
+      return `${(clamped / 1000).toFixed(1)}s`;
+    }
+
+    function setBadge(el, ok, labelOk, labelFail) {
+      if (!el) return;
+      el.dataset.state = ok ? 'ok' : 'err';
+      el.title = ok ? labelOk : labelFail;
+    }
+
+    function setValue(el, text, state = '') {
+      if (!el) return;
+      el.textContent = text;
+      if (state) el.dataset.state = state;
+      else delete el.dataset.state;
+    }
+
+    function syncLogCount() {
+      if (logCountEl) {
+        logCountEl.textContent = String(logEl.childElementCount);
+      }
+    }
+
+    function updateBootProgress(bootSummary) {
+      if (!bootSummary || typeof bootSummary !== 'object') return;
+
+      const stage = typeof bootSummary.stage === 'string' && bootSummary.stage.trim().length > 0
+        ? bootSummary.stage.trim().toUpperCase()
+        : null;
+      if (stage && bootStageEl) {
+        bootStageEl.textContent = stage;
+      }
+
+      let pct = null;
+      if (typeof bootSummary.progressPct === 'number' && Number.isFinite(bootSummary.progressPct)) {
+        pct = Math.max(0, Math.min(100, bootSummary.progressPct));
+      } else if (
+        typeof bootSummary.milestonesReached === 'number' &&
+        typeof bootSummary.totalMilestones === 'number' &&
+        bootSummary.totalMilestones > 0
+      ) {
+        pct = Math.max(0, Math.min(100, (bootSummary.milestonesReached / bootSummary.totalMilestones) * 100));
+      }
+
+      if (pct !== null && bootProgressFillEl) {
+        bootProgressFillEl.style.width = `${pct.toFixed(1)}%`;
+        if (bootProgressBarEl) {
+          bootProgressBarEl.setAttribute('aria-valuenow', String(Math.round(pct)));
+        }
+        const splashHolding = Boolean(
+          window.playgta6SplashOverlay &&
+          typeof window.playgta6SplashOverlay.getState === 'function' &&
+          window.playgta6SplashOverlay.getState()?.holdingForVisibleFrame
+        );
+        if (
+          !splashHolding &&
+          (pct >= 100 || stage === 'FIRST_VISIBLE_FRAME' || stage === 'FIRST_PRESENT' || bootSummary.readyForSplash)
+        ) {
+          bootProgressFillEl.dataset.state = 'ok';
+          bootCompleted = true;
+        }
+      }
+
+      if (typeof bootSummary.elapsedMs === 'number' && Number.isFinite(bootSummary.elapsedMs) && bootElapsedEl) {
+        bootElapsedEl.textContent = formatElapsed(bootSummary.elapsedMs);
+      }
+    }
+
+    function setStatus(text, level = 'info') {
+      statusEl.textContent = String(text ?? '');
+      const normalized = ['info', 'ok', 'warn', 'error'].includes(level) ? level : 'info';
+      statusDotEl.dataset.level = normalized;
+      if (bootProgressFillEl && normalized === 'error') {
+        bootProgressFillEl.dataset.state = 'err';
+      }
+    }
+
+    function appendLog(message, level = 'info') {
+      const text = String(message ?? '');
+      const frameMatch = WEBGPU_FRAME_LOG_RE.exec(text.trim());
+      if (frameMatch) {
+        const frameNum = Number.parseInt(frameMatch[1], 10);
+        if (Number.isSafeInteger(frameNum) && frameNum >= 1) {
+          setValue(metricEls.frames, String(frameNum));
+          const nowMs =
+            typeof performance !== 'undefined' && typeof performance.now === 'function'
+              ? performance.now()
+              : Date.now();
+          const isMilestone = WEBGPU_FRAME_LOG_MILESTONES.has(frameNum);
+          const dueByInterval =
+            frameNum > 60 &&
+            (frameNum - lastLoggedWebGpuFrame >= WEBGPU_FRAME_LOG_INTERVAL_FRAMES ||
+              nowMs - lastLoggedWebGpuFrameAtMs >= WEBGPU_FRAME_LOG_INTERVAL_MS);
+          if (!isMilestone && !dueByInterval) {
+            return;
+          }
+          lastLoggedWebGpuFrame = frameNum;
+          lastLoggedWebGpuFrameAtMs = nowMs;
+        }
+      }
+
+      const entry = document.createElement('div');
+      entry.className = 'log-entry';
+      const normalized = ['info', 'ok', 'warn', 'error'].includes(level) ? level : 'info';
+      entry.dataset.level = normalized;
+
+      const timeSpan = document.createElement('span');
+      timeSpan.className = 'log-time';
+      timeSpan.textContent = `[${formatTime()}]`;
+
+      const msgSpan = document.createElement('span');
+      msgSpan.className = 'log-msg';
+      msgSpan.textContent = text;
+
+      entry.append(timeSpan, msgSpan);
+      logEl.appendChild(entry);
+
+      while (logEl.childElementCount > MAX_LOG_LINES) {
+        logEl.removeChild(logEl.firstElementChild);
+      }
+      logEl.scrollTop = logEl.scrollHeight;
+      syncLogCount();
+    }
+
+    function updateMetrics(metrics = {}) {
+      if (!metrics || typeof metrics !== 'object') return;
+
+      if (metrics.fps !== undefined && metrics.fps !== null) {
+        const fpsVal = typeof metrics.fps === 'number' && Number.isFinite(metrics.fps)
+          ? (metrics.fps >= 10 ? Math.round(metrics.fps).toString() : metrics.fps.toFixed(1))
+          : String(metrics.fps);
+        setValue(metricEls.fps, fpsVal, typeof metrics.fps === 'number' && metrics.fps >= 30 ? 'ok' : 'info');
+        if (pillFpsEl) {
+          pillFpsEl.textContent = `${fpsVal} fps`;
+        }
+      }
+
+      const frames =
+        metrics.framesPresented ??
+        metrics.frameStats?.framesPresented ??
+        metrics.totalFrames;
+      if (frames !== undefined && frames !== null) {
+        setValue(metricEls.frames, String(frames));
+      }
+
+      const packets = metrics.gpuPackets ?? metrics.packets;
+      if (packets !== undefined && packets !== null) {
+        setValue(metricEls.gpuPackets, String(packets), 'info');
+      }
+
+      const opfsHits = metrics.opfsCacheHits ?? metrics.cacheHits;
+      if (opfsHits !== undefined && opfsHits !== null) {
+        setValue(metricEls.opfsCacheHits, String(opfsHits), Number(opfsHits) > 0 ? 'ok' : '');
+      }
+
+      if (metrics.pointerLock !== undefined) {
+        const locked = Boolean(metrics.pointerLock);
+        const label = typeof metrics.pointerLock === 'string'
+          ? metrics.pointerLock
+          : (locked ? 'Locked' : 'Unlocked');
+        setValue(metricEls.pointerLock, label, locked ? 'ok' : '');
+        syncPointerLockButton(locked);
+      }
+
+      if (metrics.gamepad !== undefined) {
+        if (typeof metrics.gamepad === 'string') {
+          setValue(metricEls.gamepad, metrics.gamepad, metrics.gamepad !== 'None' ? 'ok' : '');
+        } else if (typeof metrics.gamepad === 'number') {
+          setValue(
+            metricEls.gamepad,
+            metrics.gamepad > 0 ? `Connected (${metrics.gamepad})` : 'None',
+            metrics.gamepad > 0 ? 'ok' : ''
+          );
+        } else {
+          const active = Boolean(metrics.gamepad);
+          setValue(metricEls.gamepad, active ? 'Connected' : 'None', active ? 'ok' : '');
+        }
+      }
+
+      if (metrics.status !== undefined) {
+        setStatus(metrics.status, metrics.level || 'info');
+      }
+
+      if (metrics.bootSummary !== undefined) {
+        updateBootProgress(metrics.bootSummary);
+      }
+
+      if (
+        metrics.sideModuleCount !== undefined ||
+        Array.isArray(metrics.sideModuleUrls) ||
+        metrics.sideModuleProgress !== undefined ||
+        metrics.loadedSideModules !== undefined
+      ) {
+        updateSideModuleDisplay(
+          metrics.sideModuleProgress || {
+            sideModuleCount: metrics.sideModuleCount,
+            sideModuleUrls: metrics.sideModuleUrls,
+            loadedCount: metrics.loadedSideModules,
+          }
+        );
+      }
+
+      if (metrics.bootMode !== undefined || metrics.firstPresentSource !== undefined) {
+        updateBootModeDisplay(metrics.bootMode ?? metrics.firstPresentSource, {
+          firstPresentSource: metrics.firstPresentSource,
+        });
+      }
+
+      if (metrics.scriptedInputPreset !== undefined || metrics.inputScript !== undefined) {
+        updateScriptedInputDisplay(metrics.scriptedInputPreset ?? metrics.inputScript);
+      }
+
+      if (Array.isArray(metrics.validationErrors) && activeHudController) {
+        const summary = activeHudController.setValidationErrors(metrics.validationErrors, {
+          totalCount: metrics.validationErrorCount,
+        });
+        syncValidationPillTooltip(summary);
+      } else if (metrics.validationError !== undefined && metrics.validationError !== null) {
+        recordGpuValidationErrorDisplay(metrics.validationError);
+      }
+
+      forwardGpuBootTelemetry(metrics);
+    }
+
+    function downloadJsonFile(filename, data) {
+      if (
+        typeof Blob !== 'function' ||
+        typeof URL === 'undefined' ||
+        typeof URL.createObjectURL !== 'function'
+      ) {
+        return;
+      }
+      const blob = new Blob([data], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        anchor.style.display = 'none';
+        if (document.body) {
+          document.body.appendChild(anchor);
+        }
+        anchor.click();
+        if (anchor.parentNode) {
+          anchor.parentNode.removeChild(anchor);
+        }
+      } finally {
+        if (typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
+      }
+    }
+
+    function setCollapsed(collapsed) {
+      const next = Boolean(collapsed);
+      hudEl.classList.toggle('collapsed', next);
+      toggleBtn.textContent = next ? 'Show' : 'Hide';
+      toggleBtn.setAttribute('aria-expanded', next ? 'false' : 'true');
+    }
+
+    async function refreshServerStatus() {
+      try {
+        const res = await fetch('/api/status', { cache: 'no-store' });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        setValue(srvEls.manifest, data.hasManifest ? 'Ready' : 'Missing', data.hasManifest ? 'ok' : 'warn');
+        setValue(srvEls.bootset, data.hasBootset ? 'Ready' : 'Missing', data.hasBootset ? 'ok' : 'warn');
+        setValue(srvEls.wasm, data.hasWasmBinary ? 'Ready' : 'Not built', data.hasWasmBinary ? 'ok' : 'warn');
+        const packCount = Number.isFinite(data.shaderPackCount) ? data.shaderPackCount : 0;
+        setValue(
+          srvEls.shaders,
+          `${packCount} pack${packCount === 1 ? '' : 's'}`,
+          packCount > 0 ? 'ok' : 'warn'
+        );
+        if (data.sideModuleCount !== undefined || Array.isArray(data.sideModuleUrls)) {
+          updateSideModuleDisplay({
+            sideModuleCount: data.sideModuleCount,
+            sideModuleUrls: data.sideModuleUrls,
+          });
+        }
+        updateStaleBuildDisplay(data);
+      } catch {
+        setValue(srvEls.manifest, 'Offline', 'err');
+        setValue(srvEls.bootset, 'Offline', 'err');
+        setValue(srvEls.wasm, 'Offline', 'err');
+        setValue(srvEls.shaders, 'Offline', 'err');
+        updateStaleBuildDisplay(null);
+      }
+    }
+
+    function populateInputProfiles(selectEl, inputProfiles) {
+      if (!selectEl || !inputProfiles || typeof inputProfiles.listProfiles !== 'function') {
+        return;
+      }
+      selectEl.textContent = '';
+      for (const profile of inputProfiles.listProfiles()) {
+        const option = document.createElement('option');
+        option.value = profile.id;
+        option.textContent = profile.name;
+        selectEl.appendChild(option);
+      }
+      if (typeof inputProfiles.getActiveProfile === 'function') {
+        const active = inputProfiles.getActiveProfile();
+        if (active && typeof active.id === 'string') {
+          selectEl.value = active.id;
+        }
+      }
+    }
+
+    let activeHudController = null;
+    const initialHudQuery = parseHudQueryOptions();
+    applyHudVisibilityDom(initialHudQuery.hudVisible);
+    if (initialHudQuery.inputScript) {
+      updateScriptedInputDisplay(initialHudQuery.inputScript);
+    }
+
+    const hudApi = {
+      setStatus,
+      appendLog,
+      updateMetrics,
+      refreshServerStatus,
+      setCollapsed,
+      isVisible: () => (activeHudController ? activeHudController.isVisible() : hudVisible),
+      setVisible: setHudVisible,
+      toggleVisible: toggleHudVisible,
+      setScriptedInputStatus: updateScriptedInputDisplay,
+      setStaleBuildStatus: updateStaleBuildDisplay,
+      updateGpuBootTelemetry: forwardGpuBootTelemetry,
+      setBootMode: updateBootModeDisplay,
+      updateBootStatus: updateBootStatusDisplay,
+      setSideModules: updateSideModuleDisplay,
+      setSideModuleProgress: updateSideModuleDisplay,
+      recordValidationError: recordGpuValidationErrorDisplay,
+      onGpuValidationError: recordGpuValidationErrorDisplay,
+      togglePointerLock: () => togglePointerLockFromUi(),
+    };
+    window.playgta6Hud = hudApi;
+    window.playgta6App = null;
+    window.playgta6HudController = null;
+    window.playgta6GpuBootPanel = null;
+
+    toggleBtn.addEventListener('click', () => {
+      setCollapsed(!hudEl.classList.contains('collapsed'));
+    });
+
+    refreshStatusBtn.addEventListener('click', () => {
+      refreshServerStatus();
+    });
+
+    clearLogBtn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      lastLoggedWebGpuFrame = 0;
+      lastLoggedWebGpuFrameAtMs = -Infinity;
+      logEl.textContent = '';
+      syncLogCount();
+    });
+
+    window.addEventListener('keydown', (ev) => {
+      if (ev.code === 'F9') {
+        if (ev.repeat || isEditableEventTarget(ev.target)) return;
+        ev.preventDefault();
+        setCollapsed(!hudEl.classList.contains('collapsed'));
+        return;
+      }
+      if (
+        !activeHudController &&
+        !ev.defaultPrevented &&
+        !ev.repeat &&
+        !ev.ctrlKey &&
+        !ev.altKey &&
+        !ev.metaKey &&
+        (ev.code === 'F3' || ev.key === 'F3') &&
+        !isEditableEventTarget(ev.target)
+      ) {
+        ev.preventDefault();
+        toggleHudVisible();
+      }
+    });
+
+    const elapsedTimer = window.setInterval(() => {
+      if (bootCompleted || !bootElapsedEl) {
+        window.clearInterval(elapsedTimer);
+        return;
+      }
+      const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+      bootElapsedEl.textContent = formatElapsed(now - bootStartedAt);
+    }, 100);
+
+    let lastPointerLockedState = null;
+    function syncPointerLockButton(locked) {
+      if (!pointerLockBtn) return;
+      const isLocked = Boolean(locked);
+      pointerLockBtn.dataset.locked = isLocked ? 'true' : 'false';
+      pointerLockBtn.setAttribute('aria-pressed', isLocked ? 'true' : 'false');
+      pointerLockBtn.textContent = isLocked ? 'Unlock Mouse' : 'Lock Mouse';
+    }
+
+    function updatePointerLockState(logTransition = false) {
+      const locked = document.pointerLockElement === canvas;
+      const changed = lastPointerLockedState !== null && lastPointerLockedState !== locked;
+      lastPointerLockedState = locked;
+      updateMetrics({ pointerLock: locked });
+      syncPointerLockButton(locked);
+      if (logTransition && changed) {
+        appendLog(
+          locked ? 'Pointer lock active (press Esc to release).' : 'Pointer lock released.',
+          locked ? 'ok' : 'info'
+        );
+      }
+    }
+    document.addEventListener('pointerlockchange', () => updatePointerLockState(true));
+    document.addEventListener('pointerlockerror', () => {
+      appendLog('Pointer lock request denied by browser.', 'warn');
+      updatePointerLockState(false);
+    });
+    updatePointerLockState(false);
+
+    function togglePointerLockFromUi() {
+      const activeApp = window.playgta6App;
+      if (activeApp && typeof activeApp.unlockAudio === 'function') {
+        void activeApp.unlockAudio({ source: 'pointer-lock-button' });
+      }
+      if (activeApp && typeof activeApp.togglePointerLock === 'function') {
+        return activeApp.togglePointerLock();
+      }
+      if (document.pointerLockElement === canvas) {
+        if (typeof document.exitPointerLock === 'function') {
+          try {
+            document.exitPointerLock();
+          } catch {
+            // Ignore exitPointerLock errors.
+          }
+        }
+        return Promise.resolve({ ok: true, locked: false });
+      }
+      if (canvas && typeof canvas.requestPointerLock === 'function') {
+        try {
+          const res = canvas.requestPointerLock();
+          if (res && typeof res.catch === 'function') {
+            return res.then(
+              () => ({ ok: true, locked: document.pointerLockElement === canvas }),
+              () => {
+                appendLog('Pointer lock request denied by browser.', 'warn');
+                updatePointerLockState(false);
+                return { ok: false, locked: false };
+              }
+            );
+          }
+          return Promise.resolve({ ok: true, locked: document.pointerLockElement === canvas });
+        } catch {
+          appendLog('Pointer lock request denied by browser.', 'warn');
+          updatePointerLockState(false);
+          return Promise.resolve({ ok: false, locked: false });
+        }
+      }
+      return Promise.resolve({ ok: false, locked: false });
+    }
+
+    if (pointerLockBtn) {
+      pointerLockBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void togglePointerLockFromUi();
+      });
+    }
+
+    function updateGamepadState() {
+      if (typeof navigator.getGamepads !== 'function') {
+        updateMetrics({ gamepad: 'Unsupported' });
+        return;
+      }
+      const pads = Array.from(navigator.getGamepads() || []).filter(Boolean);
+      if (pads.length === 0) {
+        updateMetrics({ gamepad: 'None' });
+      } else if (pads.length === 1) {
+        const label = (pads[0].id || 'Gamepad').replace(/\s+/g, ' ').trim();
+        updateMetrics({ gamepad: label.length > 34 ? `${label.slice(0, 31)}...` : label });
+      } else {
+        updateMetrics({ gamepad: `${pads.length} connected` });
+      }
+    }
+    window.addEventListener('gamepadconnected', (ev) => {
+      appendLog(`Gamepad connected: ${ev.gamepad?.id || 'controller'}`, 'ok');
+      updateGamepadState();
+    });
+    window.addEventListener('gamepaddisconnected', (ev) => {
+      appendLog(`Gamepad disconnected: ${ev.gamepad?.id || 'controller'}`, 'warn');
+      updateGamepadState();
+    });
+    updateGamepadState();
+
+    function detectWasm64(wasmApi = typeof WebAssembly !== 'undefined' ? WebAssembly : null) {
+      if (!wasmApi || typeof wasmApi.Memory !== 'function') {
+        return false;
+      }
+      // Probe spec-standard `{ address: 'i64' }` (Chrome 133+, Firefox 134+, Node 22+)
+      // first, then fall back to legacy proposal `{ index: 'i64' }` (matching W58/W60).
+      const descriptors = [
+        { initial: 1n, maximum: 2n, address: 'i64' },
+        { initial: 1n, maximum: 2n, index: 'i64' },
+      ];
+      for (const desc of descriptors) {
+        try {
+          const mem = new wasmApi.Memory(desc);
+          if (!mem || typeof mem !== 'object') {
+            continue;
+          }
+          if (typeof mem.type === 'function') {
+            try {
+              const info = mem.type();
+              if (info && typeof info === 'object') {
+                const addr = info.address ?? info.index;
+                if (addr !== undefined && addr !== 'i64') {
+                  continue;
+                }
+              }
+            } catch {
+              // Ignore optional type-reflection errors.
+            }
+          }
+          return true;
+        } catch {
+          // Try next descriptor key or report unsupported below.
+        }
+      }
+      return false;
+    }
+
+    const caps = {
+      coi: self.crossOriginIsolated === true,
+      sab: typeof SharedArrayBuffer === 'function',
+      webgpu: 'gpu' in navigator,
+      wasm64: detectWasm64(),
+      opfs: Boolean(navigator.storage && typeof navigator.storage.getDirectory === 'function'),
+      gamepad: typeof navigator.getGamepads === 'function',
+    };
+
+    setBadge(capEls.coi, caps.coi && caps.sab, 'Cross-Origin Isolated with SharedArrayBuffer', 'Requires COOP/COEP headers for SharedArrayBuffer');
+    setBadge(capEls.webgpu, caps.webgpu, 'WebGPU available', 'WebGPU unavailable');
+    setBadge(capEls.wasm64, caps.wasm64, 'WebAssembly Memory64 supported', 'WebAssembly Memory64 unsupported');
+    setBadge(capEls.opfs, caps.opfs, 'Origin Private File System supported', 'OPFS unavailable');
+    setBadge(capEls.gamepad, caps.gamepad, 'Gamepad API available', 'Gamepad API unavailable');
+
+    const missingRequiredCaps = [];
+    if (!caps.coi || !caps.sab) {
+      missingRequiredCaps.push('COOP/COEP (SharedArrayBuffer)');
+    }
+    if (!caps.webgpu) {
+      missingRequiredCaps.push('WebGPU');
+    }
+    if (missingRequiredCaps.length > 0 && capabilityBannerEl && capabilityBannerTextEl) {
+      capabilityBannerTextEl.textContent = `Missing required: ${missingRequiredCaps.join(', ')}.`;
+      capabilityBannerEl.hidden = false;
+    }
+
+    appendLog(
+      `COI/SAB: ${caps.coi && caps.sab} | WebGPU: ${caps.webgpu} | Wasm64: ${caps.wasm64} | OPFS: ${caps.opfs} | Gamepad: ${caps.gamepad}`
+    );
+
+    refreshServerStatus();
+
+    if (!caps.coi || !caps.sab) {
+      bootCompleted = true;
+      window.clearInterval(elapsedTimer);
+      if (bootStageEl) bootStageEl.textContent = 'BLOCKED';
+      setStatus('Missing COOP/COEP', 'error');
+      appendLog('Serve via server/serve_local.py so COOP/COEP headers enable SharedArrayBuffer.', 'error');
+    } else {
+      const app = bootstrapPlayGta6App({
+        canvas,
+        splashContainer: splashOverlayRoot,
+        gpuBootPanelRoot,
+        hud: hudApi,
+        dataBase: `${location.origin}/data/`,
+        defaultHoldUntilVisible: true,
+      });
+
+      let hudController = null;
+      let ownsGpuBootPanel = false;
+      let gpuBootPanel = app.gpuBootPanel || null;
+      const GpuBootPanelCtor = globalThis.PlayGta6GpuBootPanel?.GpuBootPanelController;
+      if (!gpuBootPanel && gpuBootPanelRoot && typeof GpuBootPanelCtor === 'function') {
+        gpuBootPanel = new GpuBootPanelCtor({
+          container: gpuBootPanelRoot,
+          collapsed: true,
+          onExportMissingShaders(jsonText, payload) {
+            if (hudController && hudController.isExportingMissingShaders) {
+              return;
+            }
+            downloadJsonFile('playgta6-missing-shaders.json', jsonText);
+            const count =
+              payload && Number.isFinite(payload.missingShaderCount)
+                ? payload.missingShaderCount
+                : 0;
+            appendLog(
+              `Exported missing-shader report (${count} missing shader${count === 1 ? '' : 's'}) to playgta6-missing-shaders.json.`,
+              'ok'
+            );
+          },
+        });
+        ownsGpuBootPanel = true;
+      }
+
+      const smokeRunnerProxy = {
+        get recorder() {
+          return app.getSmokeRunner()?.recorder || null;
+        },
+        get running() {
+          return Boolean(app.getSmokeRunner()?.running);
+        },
+        start() {
+          const runner = app.getSmokeRunner();
+          return runner ? runner.start() : false;
+        },
+        stop() {
+          const runner = app.getSmokeRunner();
+          return runner ? runner.stop() : false;
+        },
+        startRecording() {
+          const runner = app.getSmokeRunner();
+          if (!runner) {
+            throw new Error('Smoke demo runner is not active');
+          }
+          return runner.startRecording();
+        },
+        stopRecording() {
+          const runner = app.getSmokeRunner();
+          if (!runner) {
+            throw new Error('Smoke demo runner is not active');
+          }
+          return runner.stopRecording();
+        },
+        exportTraceBytes(opts) {
+          const runner = app.getSmokeRunner();
+          return runner ? runner.exportTraceBytes(opts) : new Uint8Array(0);
+        },
+        exportTraceMetadata() {
+          const runner = app.getSmokeRunner();
+          return runner ? runner.exportTraceMetadata() : null;
+        },
+      };
+
+      const initialScriptedInputPreset =
+        app.bootUrlOptions?.inputScript ?? currentScriptedInputPreset ?? initialHudQuery.inputScript;
+
+      hudController = new HudController({
+        app,
+        sessionController: app.session,
+        smokeDemoRunner: smokeRunnerProxy,
+        storageManager: app.storageManager,
+        crashReporter: app.crashReporter,
+        perfMonitor: app.perfMonitor,
+        inputProfiles: app.inputProfiles,
+        gpuBootPanel,
+        hud: hudApi,
+        visible: hudVisible,
+        scriptedInputPreset: initialScriptedInputPreset,
+        enableToggleShortcut: true,
+        toggleShortcutTarget: window,
+        toggleShortcutKey: 'F3',
+        displayElements: {
+          hudRootEl: hudEl,
+          scriptedInputBadge: scriptedInputBadgeEl,
+          staleBuildBadge: staleBuildBadgeEl,
+          bootModeBadge: bootModeBadgeEl,
+          sideModuleStatusEl,
+          validationCountEl: gpuValidationErrorsEl,
+          validationLatestEl,
+          validationBannerEl,
+        },
+      });
+      activeHudController = hudController;
+      if (lastServerStaleStatus !== null) {
+        activeHudController.setStaleBuildStatus(lastServerStaleStatus);
+      }
+      syncBootDiagnosticDisplay();
+
+      populateInputProfiles(profileSelect, app.inputProfiles);
+      hudController.bindButtons({
+        smokeDemoBtn,
+        restartBtn,
+        recordTraceBtn,
+        exportTraceBtn,
+        clearCacheBtn,
+        exportSavesBtn,
+        exportCrashBtn,
+        exportMissingShadersBtn,
+        profileSelect,
+      });
+
+      window.playgta6App = app;
+      window.playgta6HudController = hudController;
+      window.playgta6SplashOverlay = app.splashOverlay;
+      window.playgta6BootOrchestrator = app.bootOrchestrator;
+      window.playgta6GpuBootPanel = gpuBootPanel;
+
+      const syncControlStates = () => {
+        const isSmoke = app.session.getState() === 'running_smoke';
+        if (smokeDemoBtn) {
+          smokeDemoBtn.dataset.active = isSmoke ? 'true' : 'false';
+          smokeDemoBtn.setAttribute('aria-pressed', isSmoke ? 'true' : 'false');
+          smokeDemoBtn.textContent = isSmoke ? 'Stop Smoke' : 'Smoke Demo';
+        }
+        if (recordTraceBtn) {
+          const recording = Boolean(app.getSmokeRunner()?.recorder?.isRecording?.());
+          recordTraceBtn.dataset.recording = recording ? 'true' : 'false';
+          recordTraceBtn.setAttribute('aria-pressed', recording ? 'true' : 'false');
+          recordTraceBtn.textContent = recording ? 'Stop Trace' : 'Record Trace';
+        }
+        if (app.bootTracer && typeof app.bootTracer.getSummary === 'function') {
+          const summary = app.bootTracer.getSummary();
+          updateBootProgress(summary);
+          forwardGpuBootTelemetry({ bootSummary: summary });
+        }
+        const activeScript =
+          (typeof app.getBootTelemetry === 'function' ? app.getBootTelemetry()?.inputScript : null) ??
+          app.bootUrlOptions?.inputScript ??
+          null;
+        if (activeScript !== hudController.getScriptedInputStatus()) {
+          hudController.setScriptedInputStatus(activeScript, { updateHudStatus: false });
+        }
+        syncBootDiagnosticDisplay();
+      };
+
+      const unsubscribeSession = app.session.onStateChange(() => {
+        syncControlStates();
+      });
+      if (recordTraceBtn) {
+        recordTraceBtn.addEventListener('click', () => {
+          queueMicrotask(syncControlStates);
+        });
+      }
+      syncControlStates();
+
+      window.addEventListener('pagehide', () => {
+        window.clearInterval(elapsedTimer);
+        unsubscribeSession();
+        activeHudController = null;
+        hudController.destroy();
+        if (ownsGpuBootPanel && gpuBootPanel && typeof gpuBootPanel.destroy === 'function') {
+          gpuBootPanel.destroy();
+        }
+        void app.destroy();
+      });
+
+      if (!caps.webgpu) {
+        bootCompleted = true;
+        window.clearInterval(elapsedTimer);
+        if (bootStageEl) bootStageEl.textContent = 'NO_WEBGPU';
+        setStatus('WebGPU unavailable', 'error');
+        appendLog('WebGPU is unavailable in this browser.', 'error');
+      } else {
+        setStatus('Booting runtime...', 'info');
+        app.start()
+          .then(() => {
+            syncControlStates();
+          })
+          .catch((err) => {
+            bootCompleted = true;
+            window.clearInterval(elapsedTimer);
+            setStatus('Startup error', 'error');
+            appendLog(`Runtime startup failed: ${err?.message || err}`, 'error');
+          });
+      }
+    }
+  </script>
+</body>
+</html>

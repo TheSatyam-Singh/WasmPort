@@ -1,0 +1,196 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Cancel superseded runs on the same PR branch; never cancel runs on main.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.head_ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  hygiene:
+    name: No Game Files Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject forbidden game extensions or .env in git
+        run: |
+          BAD=$(git ls-files | grep -iE '(^|/)\.env$|\.(rpf|xvd|xvc|ttpf|awc|dxbc|spv|wgsl\.pack|pgim|exe|dll)$' || true)
+          if [ -n "$BAD" ]; then
+            echo "Forbidden files tracked in git:"
+            echo "$BAD"
+            exit 1
+          fi
+
+  stale-revert:
+    name: No Stale Revert Guard
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python tools/check_stale_revert.py --base origin/${{ github.base_ref }} --head HEAD
+
+  rust:
+    name: Rust Pipelines (recomp, shaders, tools)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Report LLVM tools (which llc/opt the recompiler will use)
+        run: |
+          which -a llc opt clang || true
+          clang --version || true
+          readlink -f /usr/bin/clang || true
+          ls /usr/lib | grep -i llvm || true
+      - run: cargo test --workspace
+
+  runtime-cpp:
+    name: C++ Runtime ABI Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: runtime-cpp
+          save: ${{ github.ref == 'refs/heads/main' }}
+      - run: |
+          cmake -S runtime -B runtime/build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build runtime/build-host --parallel
+          ctest --test-dir runtime/build-host --output-on-failure --parallel 4
+
+  runtime-wasm64:
+    name: Wasm64 Runtime Build (Emscripten)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: '7.0.1'
+          actions-cache-folder: emsdk-cache
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: runtime-wasm64
+          save: ${{ github.ref == 'refs/heads/main' }}
+      - name: Configure and build Wasm64 PIC playgta6_core
+        env:
+          CCACHE_COMPILERCHECK: string:emsdk-7.0.1
+        run: |
+          emcc --version
+          emcmake cmake -S runtime -B runtime/build-wasm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            "-DCMAKE_C_FLAGS=-sMEMORY64=1 -pthread -fPIC" \
+            "-DCMAKE_CXX_FLAGS=-sMEMORY64=1 -pthread -fPIC"
+          cmake --build runtime/build-wasm64 --target playgta6_core --parallel
+      - name: Compile wasm_boot/main (PIC + wasm-exceptions) and verify Wasm64 link + ABI
+        run: |
+          mkdir -p runtime/build-wasm64/smoke
+          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -O2 -fPIC -fwasm-exceptions -DPG6_BOOT_LINKED_GUEST=1 -Iruntime \
+            -c runtime/wasm_boot.cpp -o runtime/build-wasm64/smoke/wasm_boot_linked.o
+          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -O2 -fPIC -fwasm-exceptions -DPG6_BOOT_LINKED_GUEST=1 -DPG6_BOOT_PROGRAM=1 -Iruntime \
+            -c runtime/wasm_boot.cpp -o runtime/build-wasm64/smoke/wasm_boot_program.o
+          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -O2 -fPIC -fwasm-exceptions -DPG6_BOOT_LINKED_GUEST=1 -Iruntime \
+            -c runtime/main.cpp -o runtime/build-wasm64/smoke/main_linked.o
+          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -O2 -fPIC -fwasm-exceptions -Iruntime \
+            -c runtime/main.cpp -o runtime/build-wasm64/smoke/main_standalone.o
+          em++ runtime/build-wasm64/smoke/main_standalone.o \
+            -Wl,--whole-archive runtime/build-wasm64/libplaygta6_core.a -Wl,--no-whole-archive \
+            runtime/build-wasm64/_deps/opus-build/libopus.a \
+            -pthread -sMEMORY64=1 -fwasm-exceptions \
+            -sPTHREAD_POOL_SIZE=4 \
+            -sMODULARIZE=1 -sEXPORT_NAME=createRuntimeModule \
+            -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=16GB \
+            -Wl,--wrap=sbrk -sENVIRONMENT=worker \
+            -sERROR_ON_UNDEFINED_SYMBOLS=1 -lexports.js \
+            --js-library tools/wasm_test_support/host_imports.js \
+            -sINCOMING_MODULE_JS_API=locateFile,instantiateWasm,mainScriptUrlOrBlob,print,printErr,preRun,onRuntimeInitialized,noInitialRun,setStatus,onExit \
+            -sEXPORTED_RUNTIME_METHODS=wasmMemory,FS,HEAPU8,addRunDependency,removeRunDependency \
+            -sEXPORTED_FUNCTIONS=_main,_playgta6_get_input_state_ptr,_playgta6_audio_ring,_playgta6_storage_generation,_playgta6_storage_take_changed \
+            -Wl,--undefined=__playgta6_indirect_call \
+            -Wl,--undefined=__playgta6_trap \
+            -Wl,--undefined=__playgta6_unimplemented \
+            -Wl,--undefined=__playgta6_divide_error \
+            -Wl,--undefined=__playgta6_cpuid \
+            -Wl,--undefined=__playgta6_rdtsc \
+            -Wl,--undefined=__playgta6_rdtscp \
+            -Wl,--undefined=__playgta6_xgetbv \
+            -o runtime/build-wasm64/smoke/runtime.js
+          test -s runtime/build-wasm64/smoke/runtime.js
+          test -s runtime/build-wasm64/smoke/runtime.wasm
+          python3 tools/check_wasm_exports.py runtime/build-wasm64/smoke/runtime.wasm \
+            --require-memory64 --require-shared-memory --require-host-imports
+
+  native-executor-windows:
+    name: Native Executor Build (Dawn, Windows)
+    runs-on: windows-latest
+    env:
+      # The runner has no GPU: every executor the tests create uses Dawn's WARP software adapter, explicitly.
+      PG6_FORCE_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check HTTP range cache replacement on Windows
+        env:
+          PG6_TEST_REQUIRE_FILE_ID: "1"
+        run: python -m unittest tests.test_serve_local.TestServeLocalRangeFastpath.test_same_size_same_mtime_replacement_invalidates_cached_range tests.test_serve_local.TestServeLocalRangeFastpath.test_replaced_file_does_not_mix_old_and_new_pooled_readers tests.test_serve_local.TestServeLocalRangeFastpath.test_windows_ctime_disagreement_does_not_change_validator
+      - name: Cache pinned Dawn + DXC prebuilts
+        uses: actions/cache@v4
+        with:
+          path: .fc-cache
+          key: fc-dawn-7435fd87c506-dxc-1.9.2609-${{ github.event.repository.name }}
+      - name: Configure (PLAYGTA6_NATIVE_EXECUTOR=ON)
+        # The VS generator compiles one target's sources serially unless cl gets /MP (--parallel only fans out
+        # across targets): playgta6_core's ~70 TUs were a ~3 min serial stretch the other targets waited on.
+        env:
+          CXXFLAGS: /MP
+        run: cmake -S runtime -B build-native-exec -DCMAKE_BUILD_TYPE=Release -DPLAYGTA6_NATIVE_EXECUTOR=ON "-DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.fc-cache"
+      - name: Build everything (boot harness, executor, and all runtime unit tests)
+        run: cmake --build build-native-exec --config Release --parallel
+      # The Linux job skips every Windows-only branch (lazy commit, write tracking, the D3D12 export
+      # surface, minidumps); the full suite runs here against the same build. GPU tests skip without an adapter.
+      - name: Run all runtime unit tests (Windows paths) and executor tests
+        run: ctest --test-dir build-native-exec -C Release --output-on-failure --parallel 4 --timeout 300 -E "test_native_exec_(warp_correctness|gpu_stall|thread_budget)"
+      # The WARP executor suites run one at a time (the stall watch is timing based) and a skip fails the step: they are the
+      # regression net for the executor (pass splits, submit cuts, replay/join, alias sharing, byte-exact vs a CPU model;
+      # GPU stall stop + recover; host thread budget under --browser-profile). This job is not a required check; making it one is a repository setting.
+      - name: WARP executor suites (correctness + GPU stall watch e2e + host thread budget), must run, not skip
+        env:
+          PG6_RUN_GPU_STALL_E2E: "1"
+        run: |
+          ctest --test-dir build-native-exec -C Release --output-on-failure --timeout 240 -R "test_native_exec_(warp_correctness|gpu_stall|thread_budget)" | Tee-Object -Variable out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (($out | Out-String) -match "Skipped|Not Run") { throw "a WARP executor suite was skipped" }
+      - name: E2E smoke on the WARP software adapter (replay, digests, PNG dump, native_replay_compare --self-check)
+        run: python tests/native_exec_warp_smoke.py --exec build-native-exec/Release/pg6_native_exec.exe --gen build-native-exec/Release/gen_native_exec_trace.exe
+
+  python-and-web:
+    name: Server, Local Env & Web JS Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python -m unittest discover -s tests -v
+      - run: |
+          for f in $(find web -name '*.js'); do node --check "$f"; done
+          node --test tests/*.mjs

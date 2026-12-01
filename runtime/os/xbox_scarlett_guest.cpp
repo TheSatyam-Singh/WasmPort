@@ -1,0 +1,2641 @@
+#include "os/guest_window.h"
+#include "os/xbox_scarlett_guest.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cctype>
+#include <chrono>
+#include <cinttypes>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "guest/guest_runtime.h"
+#include "os/bcpack.h"
+#include "os/os_shim.h"
+#include "os/runtime_thread_counter.h"
+#include "os/thread_name.h"
+#include "os/vmem.h"
+#include "os/win32_kernel.h"
+#include "os/win32_loader.h"
+#include "os/xbox_scarlett.h"
+
+namespace playgta6::os::scarlett::guest_api {
+
+using com::GuestPtr;
+using com::Guid;
+using com::OutPtr;
+
+namespace {
+
+constexpr HResult kOk = com::S_OK_HR;
+
+std::string hex64(uint64_t v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%" PRIx64, v);
+    return buf;
+}
+
+std::string hr_text(HResult hr) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%08" PRIX32, static_cast<uint32_t>(hr));
+    return buf;
+}
+
+void diag(const std::string& message) {
+    com::detail::diagnostic(message.c_str());
+}
+
+int64_t trace_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+bool path_is_audio(const std::u16string& path) {
+    std::string lower;
+    for (char16_t c : path) {
+        lower.push_back(static_cast<char>(c < 0x80 ? std::tolower(static_cast<int>(c)) : '?'));
+    }
+    return lower.find("audio") != std::string::npos;
+}
+
+// PG6_AUDIO_TRACE=1: every request on a file whose path names audio (at most 2000 lines).
+void trace_audio_request(const std::u16string& path, const DStorageRequest& r, HResult hr, int64_t enqueued_ms) {
+    static std::atomic<uint32_t> lines{0};
+    if (!path_is_audio(path) || lines.fetch_add(1) >= 2000) {
+        return;
+    }
+    std::string name;
+    for (char16_t c : path) {
+        name.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    }
+    char line[400];
+    std::snprintf(line, sizeof(line),
+                  "audio-trace: XCRDAPI '%s' +0x%" PRIx64 " %u -> %u bytes, options 0x%" PRIx64 ", %s, %" PRId64
+                  " ms after enqueue (t=%" PRId64 ")",
+                  name.c_str(), r.source_offset, r.source_size, r.destination_size, r.options, hr_text(hr).c_str(),
+                  trace_now_ms() - enqueued_ms, trace_now_ms());
+    diag(line);
+}
+
+// One diagnostic per distinct problem (requests can fail by the thousand).
+struct OnceFlags {
+    std::atomic<bool> bad_options{false};
+    std::atomic<bool> bcpack{false};
+    std::atomic<bool> bad_pages{false};
+    std::atomic<bool> bad_request{false};
+    std::atomic<bool> read_failed{false};
+    std::atomic<bool> inflate_failed{false};
+    std::atomic<bool> bcpack_failed{false};
+    std::atomic<bool> bad_signal{false};
+    std::atomic<bool> closed_queue{false};
+};
+OnceFlags& once() {
+    static OnceFlags f;
+    return f;
+}
+std::atomic<DStorageFenceSignalHook> g_fence_signal_hook{nullptr};
+void diag_once(std::atomic<bool>& flag, const std::string& message) {
+    if (!flag.exchange(true, std::memory_order_relaxed)) {
+        diag(message);
+    }
+}
+
+// Reads a NUL-terminated guest string of up to `max_chars` characters (empty if unreadable).
+template <typename Ch>
+bool read_guest_string(uint64_t va, size_t max_chars, std::basic_string<Ch>* out) {
+    out->clear();
+    if (va == 0) {
+        return false;
+    }
+    constexpr size_t kChunk = 64;
+    Ch buf[kChunk];
+    for (size_t done = 0; done < max_chars;) {
+        const size_t n = std::min(kChunk, max_chars - done);
+        if (!com::read_guest(va + done * sizeof(Ch), buf, n * sizeof(Ch))) {
+            // The chunk may run past the end of mapped memory: fall back to one character.
+            Ch c{};
+            if (!com::read_guest(va + done * sizeof(Ch), &c, sizeof(Ch))) {
+                return false;
+            }
+            if (c == Ch{}) {
+                return true;
+            }
+            out->push_back(c);
+            ++done;
+            continue;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            if (buf[i] == Ch{}) {
+                return true;
+            }
+            out->push_back(buf[i]);
+        }
+        done += n;
+    }
+    return false;  // no terminator within max_chars
+}
+
+// ---------------------------------------------------------------------------
+// Statistics and tuning
+// ---------------------------------------------------------------------------
+
+struct Counters {
+    std::atomic<uint64_t> requests_completed{0};
+    std::atomic<uint64_t> requests_failed{0};
+    std::atomic<uint64_t> requests_cancelled{0};
+    std::atomic<uint64_t> bytes_delivered{0};
+    std::atomic<uint64_t> file_reads{0};
+    std::atomic<uint64_t> coalesced_requests{0};
+    std::atomic<uint64_t> decompressed_requests{0};
+    std::atomic<uint64_t> submits{0};
+    std::atomic<uint64_t> live_queues{0};
+    std::atomic<uint64_t> physical_page_requests{0};
+    std::atomic<uint64_t> bcpack_requests{0};  // all BCPack requests (option bits 1-4)
+    std::atomic<uint64_t> bcpack_decoded{0};   // ... of which unpacked into their destination
+
+    std::atomic<uint32_t> worker_threads{1};
+    std::atomic<uint64_t> max_gap{64 * 1024};
+    std::atomic<uint64_t> max_span{4 * 1024 * 1024};
+    std::atomic<uint64_t> staging_size{32 * 1024 * 1024};
+};
+Counters& counters() {
+    static Counters c;
+    return c;
+}
+
+// Live status arrays and queues, for dstorage_debug_state() (what a stalled load waits on).
+class DStorageStatusArray;
+class DStorageQueue;
+struct Registry {
+    std::mutex mutex;
+    std::set<DStorageStatusArray*> arrays;
+    std::set<DStorageQueue*> queues;
+};
+Registry& registry() {
+    static Registry* r = new Registry;  // never destroyed: objects may outlive static teardown
+    return *r;
+}
+// Worker heartbeat: active batch count, when the current busy period started (0 = idle), and total batches.
+std::atomic<uint32_t> g_active_batches{0};
+std::atomic<int64_t> g_worker_busy_since_ms{0};
+std::atomic<uint64_t> g_worker_batches{0};
+
+// ---------------------------------------------------------------------------
+// Inflate (RFC 1950 / RFC 1951)
+// ---------------------------------------------------------------------------
+
+constexpr uint16_t kLengthBase[29] = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
+                                      31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+constexpr uint8_t kLengthExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+                                      2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+constexpr uint16_t kDistBase[30] = {1,   2,   3,   4,   5,   7,    9,    13,   17,   25,   33,   49,   65,    97,    129,
+                                    193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+constexpr uint8_t kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+                                    6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+constexpr uint8_t kCodeLengthOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+
+constexpr std::array<uint8_t, 256> kByteReverse = [] {
+    std::array<uint8_t, 256> t{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint8_t r = 0;
+        for (int b = 0; b < 8; ++b) {
+            r = static_cast<uint8_t>((r << 1) | ((i >> b) & 1u));
+        }
+        t[i] = r;
+    }
+    return t;
+}();
+
+template <int FastBits, int MaxSyms>
+struct HuffmanTable {
+    static constexpr int kFastBits = FastBits;
+    static constexpr uint32_t kFastSize = 1u << FastBits;
+    static constexpr uint32_t kFastMask = kFastSize - 1u;
+
+    uint16_t count[16];
+    uint16_t symbol[MaxSyms];
+    // Fast table indexed by the next kFastBits input bits (LSB first): (symbol << 4) | length,
+    // 0 for codes longer than kFastBits or unused codes.
+    uint16_t fast[kFastSize];
+
+    // false for an over-subscribed set of lengths (incomplete sets decode until an unused code).
+    bool build(const uint8_t* lengths, int n) {
+        std::memset(count, 0, sizeof(count));
+        std::memset(fast, 0, sizeof(fast));
+        for (int i = 0; i < n; ++i) {
+            ++count[lengths[i]];
+        }
+        if (count[0] == n) {
+            return true;  // no codes: decoding anything fails
+        }
+        int left = 1;
+        for (int len = 1; len <= 15; ++len) {
+            left <<= 1;
+            left -= count[len];
+            if (left < 0) {
+                return false;
+            }
+        }
+        uint16_t offs[16]{};
+        for (int len = 1; len < 15; ++len) {
+            offs[len + 1] = static_cast<uint16_t>(offs[len] + count[len]);
+        }
+        for (int i = 0; i < n; ++i) {
+            if (lengths[i] != 0) {
+                symbol[offs[lengths[i]]++] = static_cast<uint16_t>(i);
+            }
+        }
+        // Canonical codes, then the reversed (LSB-first) fast entries up to kFastBits.
+        uint32_t code = 0;
+        int index = 0;
+        const int fast_max = std::min(15, kFastBits);
+        for (int len = 1; len <= fast_max; ++len) {
+            const uint32_t step = 1u << len;
+            const int shift = 16 - len;
+            for (int k = 0; k < count[len]; ++k, ++code, ++index) {
+                const uint32_t rev16 = (static_cast<uint32_t>(kByteReverse[code & 0xFFu]) << 8) |
+                                       static_cast<uint32_t>(kByteReverse[(code >> 8) & 0xFFu]);
+                const uint32_t rev = rev16 >> shift;
+                const uint16_t entry = static_cast<uint16_t>((symbol[index] << 4) | len);
+                for (uint32_t fill = rev; fill < kFastSize; fill += step) {
+                    fast[fill] = entry;
+                }
+            }
+            code <<= 1;
+        }
+        return true;
+    }
+};
+
+// Per-worker reusable inflate tables (~4 KiB, zero heap allocations, no per-block stack zeroing).
+struct InflateWorkspace {
+    HuffmanTable<7, 19> lencode;
+    HuffmanTable<10, 288> lit;
+    HuffmanTable<9, 32> dist;
+    uint8_t lengths[320];
+
+    void reset() noexcept { std::memset(lengths, 0, sizeof(lengths)); }
+};
+
+class Inflater {
+public:
+    Inflater(const uint8_t* src, size_t len, uint8_t* dst, size_t cap, InflateWorkspace& ws)
+        : src_(src), len_(len), dst_(dst), cap_(cap), ws_(ws) {}
+
+    InflateStatus run() {
+        for (;;) {
+            uint32_t last = 0;
+            uint32_t type = 0;
+            if (!bits(1, &last) || !bits(2, &type)) {
+                return InflateStatus::Truncated;
+            }
+            InflateStatus st = InflateStatus::BadData;
+            if (type == 0) {
+                st = stored();
+            } else if (type == 1) {
+                st = fixed();
+            } else if (type == 2) {
+                st = dynamic();
+            }
+            if (st != InflateStatus::Ok) {
+                return st;
+            }
+            if (last != 0) {
+                return InflateStatus::Ok;
+            }
+        }
+    }
+
+    size_t produced() const { return out_; }
+
+    // Discards bits up to the next byte boundary and returns the unread input position.
+    size_t byte_position() {
+        const int drop = bitcnt_ % 8;
+        bitbuf_ >>= drop;
+        bitcnt_ -= drop;
+        return pos_ - static_cast<size_t>(bitcnt_ / 8);
+    }
+
+private:
+    bool need(int n) {
+        if (bitcnt_ >= n) {
+            return true;
+        }
+        if constexpr (std::endian::native == std::endian::little) {
+            if (bitcnt_ < 56 && pos_ + 8 <= len_) {
+                uint64_t w = 0;
+                std::memcpy(&w, src_ + pos_, sizeof(w));
+                const int bytes = (63 - bitcnt_) >> 3;  // 1..7 bytes; keeps bits >= bitcnt_ zero
+                const uint64_t mask = (uint64_t{1} << (bytes * 8)) - 1u;
+                bitbuf_ |= (w & mask) << bitcnt_;
+                pos_ += static_cast<size_t>(bytes);
+                bitcnt_ += bytes * 8;
+                if (bitcnt_ >= n) {
+                    return true;
+                }
+            } else if (bitcnt_ <= 32 && pos_ + 4 <= len_) {
+                uint32_t w = 0;
+                std::memcpy(&w, src_ + pos_, sizeof(w));
+                bitbuf_ |= static_cast<uint64_t>(w) << bitcnt_;
+                bitcnt_ += 32;
+                pos_ += 4;
+                if (bitcnt_ >= n) {
+                    return true;
+                }
+            }
+        }
+        while (bitcnt_ < n) {
+            if (pos_ >= len_) {
+                return false;
+            }
+            bitbuf_ |= static_cast<uint64_t>(src_[pos_++]) << bitcnt_;
+            bitcnt_ += 8;
+        }
+        return true;
+    }
+
+    bool bits(int n, uint32_t* out) {
+        if (n == 0) {
+            *out = 0;
+            return true;
+        }
+        if (!need(n)) {
+            return false;
+        }
+        *out = static_cast<uint32_t>(bitbuf_ & ((1ull << n) - 1));
+        bitbuf_ >>= n;
+        bitcnt_ -= n;
+        return true;
+    }
+
+    // Symbol or -1 (truncated) / -2 (invalid code).
+    template <typename Table>
+    int decode(const Table& h) {
+        if (bitcnt_ < Table::kFastBits) {
+            need(Table::kFastBits);  // may come up short at the end of the input
+        }
+        const uint16_t e = h.fast[bitbuf_ & Table::kFastMask];
+        const int elen = e & 15;
+        if (e != 0 && elen <= bitcnt_) {
+            bitbuf_ >>= elen;
+            bitcnt_ -= elen;
+            return e >> 4;
+        }
+        int code = 0;
+        int first = 0;
+        int index = 0;
+        for (int len = 1; len <= 15; ++len) {
+            uint32_t bit = 0;
+            if (!bits(1, &bit)) {
+                return -1;
+            }
+            code |= static_cast<int>(bit);
+            const int count = h.count[len];
+            if (code - count < first) {
+                return h.symbol[index + (code - first)];
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        return -2;
+    }
+
+    InflateStatus stored() {
+        size_t p = byte_position();
+        bitbuf_ = 0;
+        bitcnt_ = 0;
+        if (len_ - p < 4) {
+            return InflateStatus::Truncated;
+        }
+        const uint32_t n = src_[p] | (src_[p + 1] << 8);
+        const uint32_t nn = src_[p + 2] | (src_[p + 3] << 8);
+        p += 4;
+        if (n != (~nn & 0xFFFFu)) {
+            return InflateStatus::BadData;
+        }
+        if (len_ - p < n) {
+            return InflateStatus::Truncated;
+        }
+        if (cap_ - out_ < n) {
+            return InflateStatus::OutputTooSmall;
+        }
+        std::memcpy(dst_ + out_, src_ + p, n);
+        out_ += n;
+        pos_ = p + n;
+        return InflateStatus::Ok;
+    }
+
+    template <typename LitTable, typename DistTable>
+    InflateStatus codes(const LitTable& lit, const DistTable& dist) {
+        // Hoist bit-stream and output cursors into locals so writes through uint8_t* dst do not
+        // force strict-aliasing reloads of member fields on every decoded symbol.
+        const uint8_t* const src = src_;
+        const size_t len = len_;
+        uint8_t* const dst = dst_;
+        const size_t cap = cap_;
+        size_t pos = pos_;
+        size_t out = out_;
+        uint64_t bitbuf = bitbuf_;
+        int bitcnt = bitcnt_;
+
+        auto commit = [&] {
+            pos_ = pos;
+            out_ = out;
+            bitbuf_ = bitbuf;
+            bitcnt_ = bitcnt;
+        };
+
+        auto refill = [&] {
+            if constexpr (std::endian::native == std::endian::little) {
+                if (bitcnt < 56 && pos + 8 <= len) [[likely]] {
+                    uint64_t w = 0;
+                    std::memcpy(&w, src + pos, sizeof(w));
+                    const int bytes = (63 - bitcnt) >> 3;
+                    const uint64_t mask = (uint64_t{1} << (bytes * 8)) - 1u;
+                    bitbuf |= (w & mask) << bitcnt;
+                    pos += static_cast<size_t>(bytes);
+                    bitcnt += bytes * 8;
+                    return;
+                }
+            }
+            while (bitcnt < 56 && pos < len) {
+                bitbuf |= static_cast<uint64_t>(src[pos++]) << bitcnt;
+                bitcnt += 8;
+            }
+        };
+
+        auto decode_slow = [&](const auto& h) -> int {
+            int code = 0;
+            int first = 0;
+            int index = 0;
+            for (int clen = 1; clen <= 15; ++clen) {
+                if (bitcnt == 0) {
+                    if (pos >= len) {
+                        return -1;
+                    }
+                    bitbuf = src[pos++];
+                    bitcnt = 8;
+                }
+                const int bit = static_cast<int>(bitbuf & 1u);
+                bitbuf >>= 1;
+                --bitcnt;
+                code |= bit;
+                const int count = h.count[clen];
+                if (code - count < first) {
+                    return h.symbol[index + (code - first)];
+                }
+                index += count;
+                first += count;
+                first <<= 1;
+                code <<= 1;
+            }
+            return -2;
+        };
+
+        for (;;) {
+            if (bitcnt < LitTable::kFastBits) {
+                refill();
+            }
+            int sym;
+            const uint16_t le = lit.fast[bitbuf & LitTable::kFastMask];
+            const int llen = le & 15;
+            if (le != 0 && llen <= bitcnt) [[likely]] {
+                bitbuf >>= llen;
+                bitcnt -= llen;
+                sym = le >> 4;
+            } else {
+                sym = decode_slow(lit);
+                if (sym < 0) {
+                    commit();
+                    return sym == -1 ? InflateStatus::Truncated : InflateStatus::BadData;
+                }
+            }
+
+            if (sym < 256) [[likely]] {
+                if (out == cap) [[unlikely]] {
+                    commit();
+                    return InflateStatus::OutputTooSmall;
+                }
+                dst[out++] = static_cast<uint8_t>(sym);
+                continue;
+            }
+            if (sym == 256) [[unlikely]] {
+                commit();
+                return InflateStatus::Ok;
+            }
+            sym -= 257;
+            if (sym >= 29) [[unlikely]] {
+                commit();
+                return InflateStatus::BadData;
+            }
+
+            // One refill guarantees >= 56 bits when pos + 8 <= len, covering length extra (<=5),
+            // distance fast lookup (<=9), and distance extra (<=13) without another refill.
+            if (bitcnt < 27) {
+                refill();
+            }
+            const int lextra = kLengthExtra[sym];
+            if (bitcnt < lextra) [[unlikely]] {
+                commit();
+                return InflateStatus::Truncated;
+            }
+            const size_t length = kLengthBase[sym] + static_cast<size_t>(bitbuf & ((uint64_t{1} << lextra) - 1u));
+            bitbuf >>= lextra;
+            bitcnt -= lextra;
+
+            int dsym;
+            const uint16_t de = dist.fast[bitbuf & DistTable::kFastMask];
+            const int dlen = de & 15;
+            if (de != 0 && dlen <= bitcnt) [[likely]] {
+                bitbuf >>= dlen;
+                bitcnt -= dlen;
+                dsym = de >> 4;
+            } else {
+                dsym = decode_slow(dist);
+                if (dsym < 0) {
+                    commit();
+                    return dsym == -1 ? InflateStatus::Truncated : InflateStatus::BadData;
+                }
+            }
+            if (dsym >= 30) [[unlikely]] {
+                commit();
+                return InflateStatus::BadData;
+            }
+
+            const int dextra = kDistExtra[dsym];
+            if (bitcnt < dextra) {
+                refill();
+                if (bitcnt < dextra) [[unlikely]] {
+                    commit();
+                    return InflateStatus::Truncated;
+                }
+            }
+            const size_t distance = kDistBase[dsym] + static_cast<size_t>(bitbuf & ((uint64_t{1} << dextra) - 1u));
+            bitbuf >>= dextra;
+            bitcnt -= dextra;
+
+            if (distance > out) [[unlikely]] {
+                commit();
+                return InflateStatus::BadData;
+            }
+            if (cap - out < length) [[unlikely]] {
+                commit();
+                return InflateStatus::OutputTooSmall;
+            }
+            uint8_t* const d = dst + out;
+            const uint8_t* const s = d - distance;
+            if (distance >= length) {
+                if (length == 3) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                } else if (length <= 7) {
+                    std::memcpy(d, s, 4);
+                    std::memcpy(d + length - 4, s + length - 4, 4);
+                } else if (length <= 16) {
+                    std::memcpy(d, s, 8);
+                    std::memcpy(d + length - 8, s + length - 8, 8);
+                } else {
+                    std::memcpy(d, s, length);
+                }
+            } else if (distance == 1) {
+                std::memset(d, s[0], length);
+            } else {
+                size_t copied = distance;
+                std::memcpy(d, s, copied);
+                while (copied < length) {
+                    const size_t chunk = std::min(copied, length - copied);
+                    std::memcpy(d + copied, d, chunk);
+                    copied += chunk;
+                }
+            }
+            out += length;
+        }
+    }
+
+    InflateStatus fixed() {
+        static const auto tables = [] {
+            std::pair<HuffmanTable<10, 288>, HuffmanTable<9, 32>> t{};
+            uint8_t lengths[288];
+            int i = 0;
+            for (; i < 144; ++i) lengths[i] = 8;
+            for (; i < 256; ++i) lengths[i] = 9;
+            for (; i < 280; ++i) lengths[i] = 7;
+            for (; i < 288; ++i) lengths[i] = 8;
+            t.first.build(lengths, 288);
+            for (i = 0; i < 30; ++i) lengths[i] = 5;
+            t.second.build(lengths, 30);
+            return t;
+        }();
+        return codes(tables.first, tables.second);
+    }
+
+    InflateStatus dynamic() {
+        uint32_t nlen = 0;
+        uint32_t ndist = 0;
+        uint32_t ncode = 0;
+        if (!bits(5, &nlen) || !bits(5, &ndist) || !bits(4, &ncode)) {
+            return InflateStatus::Truncated;
+        }
+        nlen += 257;
+        ndist += 1;
+        ncode += 4;
+        if (nlen > 286 || ndist > 30) {
+            return InflateStatus::BadData;
+        }
+        uint8_t* const lengths = ws_.lengths;
+        std::memset(lengths, 0, 19);
+        for (uint32_t i = 0; i < ncode; ++i) {
+            uint32_t v = 0;
+            if (!bits(3, &v)) {
+                return InflateStatus::Truncated;
+            }
+            lengths[kCodeLengthOrder[i]] = static_cast<uint8_t>(v);
+        }
+        if (!ws_.lencode.build(lengths, 19)) {
+            return InflateStatus::BadData;
+        }
+        uint32_t index = 0;
+        while (index < nlen + ndist) {
+            const int sym = decode(ws_.lencode);
+            if (sym < 0) {
+                return sym == -1 ? InflateStatus::Truncated : InflateStatus::BadData;
+            }
+            if (sym < 16) {
+                lengths[index++] = static_cast<uint8_t>(sym);
+                continue;
+            }
+            uint8_t value = 0;
+            uint32_t repeat = 0;
+            if (sym == 16) {
+                if (index == 0) {
+                    return InflateStatus::BadData;
+                }
+                value = lengths[index - 1];
+                if (!bits(2, &repeat)) {
+                    return InflateStatus::Truncated;
+                }
+                repeat += 3;
+            } else if (sym == 17) {
+                if (!bits(3, &repeat)) {
+                    return InflateStatus::Truncated;
+                }
+                repeat += 3;
+            } else {
+                if (!bits(7, &repeat)) {
+                    return InflateStatus::Truncated;
+                }
+                repeat += 11;
+            }
+            if (index + repeat > nlen + ndist) {
+                return InflateStatus::BadData;
+            }
+            std::memset(lengths + index, value, repeat);
+            index += repeat;
+        }
+        if (lengths[256] == 0) {
+            return InflateStatus::BadData;  // no end-of-block code
+        }
+        if (!ws_.lit.build(lengths, static_cast<int>(nlen)) ||
+            !ws_.dist.build(lengths + nlen, static_cast<int>(ndist))) {
+            return InflateStatus::BadData;
+        }
+        return codes(ws_.lit, ws_.dist);
+    }
+
+    const uint8_t* src_;
+    size_t len_;
+    uint8_t* dst_;
+    size_t cap_;
+    InflateWorkspace& ws_;
+    size_t pos_ = 0;
+    size_t out_ = 0;
+    uint64_t bitbuf_ = 0;
+    int bitcnt_ = 0;
+};
+
+uint32_t adler32(const uint8_t* data, size_t len) {
+    uint32_t a = 1;
+    uint32_t b = 0;
+    while (len != 0) {
+        size_t n = std::min<size_t>(len, 5552);
+        len -= n;
+        while (n >= 16) {
+            a += data[0];  b += a;
+            a += data[1];  b += a;
+            a += data[2];  b += a;
+            a += data[3];  b += a;
+            a += data[4];  b += a;
+            a += data[5];  b += a;
+            a += data[6];  b += a;
+            a += data[7];  b += a;
+            a += data[8];  b += a;
+            a += data[9];  b += a;
+            a += data[10]; b += a;
+            a += data[11]; b += a;
+            a += data[12]; b += a;
+            a += data[13]; b += a;
+            a += data[14]; b += a;
+            a += data[15]; b += a;
+            data += 16;
+            n -= 16;
+        }
+        while (n != 0) {
+            a += *data++;
+            b += a;
+            --n;
+        }
+        a %= 65521u;
+        b %= 65521u;
+    }
+    return (b << 16) | a;
+}
+
+InflateStatus inflate_stream_with_workspace(InflateWorkspace& ws,
+                                            const uint8_t* src,
+                                            size_t src_len,
+                                            uint8_t* dst,
+                                            size_t dst_cap,
+                                            size_t* out_len) {
+    *out_len = 0;
+    ws.reset();
+    const bool zlib = src_len >= 2 && (src[0] & 0x0F) == 8 && (src[0] >> 4) <= 7 &&
+                      ((static_cast<uint32_t>(src[0]) << 8) | src[1]) % 31 == 0;
+    if (zlib && (src[1] & 0x20) != 0) {
+        return InflateStatus::BadHeader;  // preset dictionary
+    }
+    const size_t skip = zlib ? 2 : 0;
+    Inflater inf(src + skip, src_len - skip, dst, dst_cap, ws);
+    const InflateStatus st = inf.run();
+    *out_len = inf.produced();
+    if (st != InflateStatus::Ok || !zlib) {
+        return st;
+    }
+    const size_t p = skip + inf.byte_position();
+    if (src_len - p < 4) {
+        return InflateStatus::Truncated;
+    }
+    const uint32_t expected = (static_cast<uint32_t>(src[p]) << 24) | (static_cast<uint32_t>(src[p + 1]) << 16) |
+                              (static_cast<uint32_t>(src[p + 2]) << 8) | src[p + 3];
+    return adler32(dst, *out_len) == expected ? InflateStatus::Ok : InflateStatus::ChecksumMismatch;
+}
+
+// ---------------------------------------------------------------------------
+// Host file access (O12 objects)
+// ---------------------------------------------------------------------------
+
+Pg6IDStorageFactory* acquire_host_factory() {
+    void* p = nullptr;
+    if (gdk::failed(pg6_xbox_DStorageGetFactory(&kIidIDStorageFactory, &p))) {
+        return nullptr;
+    }
+    return static_cast<Pg6IDStorageFactory*>(p);
+}
+
+// Reusable uninitialized byte buffer for DirectStorage I/O staging and decompression scratch.
+// Avoids std::vector<uint8_t>::resize() zero-filling megabytes right before file reads or inflate
+// overwrite every byte. Retains capacity across batches up to a per-buffer cap and releases all
+// memory once the worker goes idle (#1077).
+class UninitByteBuffer {
+public:
+    bool resize(size_t n) {
+        if (n <= cap_) {
+            size_ = n;
+            return true;
+        }
+        size_t new_cap = cap_ == 0u ? 4096u : cap_;
+        while (new_cap < n) {
+            if (new_cap > (std::numeric_limits<size_t>::max() / 2u)) {
+                new_cap = n;
+                break;
+            }
+            new_cap *= 2u;
+        }
+        auto* raw = new (std::nothrow) uint8_t[new_cap];
+        if (raw == nullptr) {
+            size_ = 0u;
+            return false;
+        }
+        buf_.reset(raw);
+        cap_ = new_cap;
+        size_ = n;
+        return true;
+    }
+
+    uint8_t* data() { return buf_.get(); }
+    const uint8_t* data() const { return buf_.get(); }
+    size_t size() const { return size_; }
+    size_t capacity() const { return cap_; }
+
+    void trim(size_t max_retained) {
+        size_ = 0u;
+        if (cap_ > max_retained) {
+            buf_.reset();
+            cap_ = 0u;
+        }
+    }
+
+    void release() {
+        buf_.reset();
+        size_ = 0u;
+        cap_ = 0u;
+    }
+
+private:
+    std::unique_ptr<uint8_t[]> buf_;
+    size_t size_ = 0u;
+    size_t cap_ = 0u;
+};
+
+// Growable power-of-two circular ring (replaces std::deque<T>, which heap-allocates per node on MSVC).
+template <typename T>
+class CircularRing {
+public:
+    bool empty() const { return count_ == 0u; }
+    size_t size() const { return count_; }
+
+    void push_back(T&& v) {
+        if (count_ == buf_.size()) {
+            grow();
+        }
+        const size_t tail = (head_ + count_) & (buf_.size() - 1u);
+        buf_[tail] = std::move(v);
+        ++count_;
+    }
+
+    T pop_front() {
+        T out = std::move(buf_[head_]);
+        head_ = (head_ + 1u) & (buf_.size() - 1u);
+        --count_;
+        return out;
+    }
+
+    template <typename Fn>
+    void for_each(Fn&& fn) {
+        if (count_ == 0u) {
+            return;
+        }
+        const size_t mask = buf_.size() - 1u;
+        for (size_t i = 0; i < count_; ++i) {
+            fn(buf_[(head_ + i) & mask]);
+        }
+    }
+
+    void swap(CircularRing& other) noexcept {
+        buf_.swap(other.buf_);
+        std::swap(head_, other.head_);
+        std::swap(count_, other.count_);
+    }
+
+private:
+    void grow() {
+        const size_t next_cap = buf_.empty() ? 16u : (buf_.size() * 2u);
+        std::vector<T> grown(next_cap);
+        if (count_ != 0u) {
+            const size_t mask = buf_.size() - 1u;
+            for (size_t i = 0; i < count_; ++i) {
+                grown[i] = std::move(buf_[(head_ + i) & mask]);
+            }
+        }
+        buf_.swap(grown);
+        head_ = 0u;
+    }
+
+    std::vector<T> buf_;
+    size_t head_ = 0u;
+    size_t count_ = 0u;
+};
+
+// Synchronous reads directly through the O12 host file object, plus bounded per-worker scratch
+// buffers and reusable inflate workspace.
+class HostReader {
+public:
+    struct ReadSpan {
+        size_t begin = 0;     // start index in file_reads
+        size_t end = 0;       // exclusive end index in file_reads
+        uint64_t start = 0;   // file byte offset
+        uint64_t length = 0;  // total coalesced byte span
+    };
+
+    HostReader() = default;
+    ~HostReader() = default;
+    HostReader(const HostReader&) = delete;
+    HostReader& operator=(const HostReader&) = delete;
+
+    HResult read(Pg6IDStorageFile* file, uint64_t offset, void* dst, uint32_t size) {
+        counters().file_reads.fetch_add(1, std::memory_order_relaxed);
+        return scarlett::dstorage_file_read_at(file, offset, dst, size);
+    }
+
+    // Per-worker retained scratch caps during active streaming bursts (#1077 memory budget):
+    // staging covers the default 4 MiB coalesced span; scratch covers typical 64 KiB..1 MiB chunks;
+    // intermediate is allocated only for combined zlib+BCPack requests.
+    static constexpr size_t kMaxRetainedStagingBytes = 4u * 1024u * 1024u;
+    static constexpr size_t kMaxRetainedScratchBytes = 1u * 1024u * 1024u;
+    static constexpr size_t kMaxRetainedIntermediateBytes = 512u * 1024u;
+    static constexpr size_t kMaxRetainedVectorBytes = 1u * 1024u * 1024u;
+
+    UninitByteBuffer staging;
+    UninitByteBuffer scratch;
+    UninitByteBuffer intermediate;
+    InflateWorkspace inflate_ws;
+
+    // Batch-planning vectors (owned exclusively by the queue's owning worker during run_batch).
+    std::vector<size_t> mem_reads;
+    std::vector<size_t> file_reads;
+    std::vector<ReadSpan> spans;
+    std::vector<HResult> results;
+
+    // Trims only decompression scratch (safe for leaf helpers without touching staging or plan vectors).
+    void trim_deliver_buffers() {
+        scratch.trim(kMaxRetainedScratchBytes);
+        intermediate.trim(kMaxRetainedIntermediateBytes);
+    }
+
+    // Trims staging + decompression scratch (safe for span helpers without touching plan vectors).
+    void trim_scratch_buffers() {
+        staging.trim(kMaxRetainedStagingBytes);
+        trim_deliver_buffers();
+    }
+
+    // Clears and trims batch-planning vectors at the end of run_batch().
+    void trim_batch_vectors() {
+        mem_reads.clear();
+        if (mem_reads.capacity() * sizeof(size_t) > kMaxRetainedVectorBytes) {
+            std::vector<size_t>().swap(mem_reads);
+        }
+        file_reads.clear();
+        if (file_reads.capacity() * sizeof(size_t) > kMaxRetainedVectorBytes) {
+            std::vector<size_t>().swap(file_reads);
+        }
+        spans.clear();
+        if (spans.capacity() * sizeof(ReadSpan) > kMaxRetainedVectorBytes) {
+            std::vector<ReadSpan>().swap(spans);
+        }
+        results.clear();
+        if (results.capacity() * sizeof(HResult) > kMaxRetainedVectorBytes) {
+            std::vector<HResult>().swap(results);
+        }
+    }
+
+    bool has_retained_buffers() const {
+        return staging.capacity() > 0u || scratch.capacity() > 0u || intermediate.capacity() > 0u ||
+               mem_reads.capacity() > 0u || file_reads.capacity() > 0u || spans.capacity() > 0u ||
+               results.capacity() > 0u;
+    }
+
+    // Releases all retained buffers when a worker goes idle so streaming RAM returns to the OS (#1077).
+    void release_all_buffers() {
+        staging.release();
+        scratch.release();
+        intermediate.release();
+        std::vector<size_t>().swap(mem_reads);
+        std::vector<size_t>().swap(file_reads);
+        std::vector<ReadSpan>().swap(spans);
+        std::vector<HResult>().swap(results);
+    }
+};
+
+
+// ---------------------------------------------------------------------------
+// Bridge objects
+// ---------------------------------------------------------------------------
+
+class DStorageStatusArray final : public com::ComObject {
+public:
+    static constexpr const char* kComClassName = "XCRDAPI.IDStorageStatusArray";
+
+    explicit DStorageStatusArray(uint32_t capacity) : capacity_(capacity), entries_(new Entry[capacity]) {
+        std::lock_guard<std::mutex> lock(registry().mutex);
+        registry().arrays.insert(this);
+    }
+    ~DStorageStatusArray() override {
+        std::lock_guard<std::mutex> lock(registry().mutex);
+        registry().arrays.erase(this);
+    }
+
+    // slot 3
+    bool IsComplete(uint32_t index) {
+        if (index >= capacity_) {
+            diag("XCRDAPI: IsComplete index " + std::to_string(index) + " out of range (capacity " +
+                 std::to_string(capacity_) + ")");
+            return false;
+        }
+        return entries_[index].done.load(std::memory_order_acquire);
+    }
+
+    // slot 4
+    HResult GetHResult(uint32_t index) {
+        if (index >= capacity_) {
+            return com::E_INVALIDARG_HR;
+        }
+        const Entry& e = entries_[index];
+        return e.done.load(std::memory_order_acquire) ? e.hr.load(std::memory_order_relaxed) : kHrPending;
+    }
+
+    uint32_t capacity() const { return capacity_; }
+
+    void mark_pending(uint32_t index) {
+        if (index < capacity_) {
+            entries_[index].done.store(false, std::memory_order_relaxed);
+            entries_[index].hr.store(kHrPending, std::memory_order_relaxed);
+            entries_[index].pending_since_ms.store(trace_now_ms(), std::memory_order_relaxed);
+        }
+    }
+
+    void complete(uint32_t index, HResult hr) {
+        if (index < capacity_) {
+            entries_[index].hr.store(hr, std::memory_order_relaxed);
+            entries_[index].pending_since_ms.store(0, std::memory_order_relaxed);
+            entries_[index].done.store(true, std::memory_order_release);
+        }
+    }
+
+    // Entries enqueued (EnqueueStatus) and not completed yet, with the oldest one's index and age.
+    uint32_t pending_entries(int64_t now_ms, uint32_t* oldest_index, int64_t* oldest_age_ms) const {
+        uint32_t n = 0;
+        *oldest_age_ms = -1;
+        for (uint32_t i = 0; i < capacity_; ++i) {
+            const int64_t since = entries_[i].pending_since_ms.load(std::memory_order_relaxed);
+            if (since == 0 || entries_[i].done.load(std::memory_order_acquire)) {
+                continue;
+            }
+            ++n;
+            if (now_ms - since > *oldest_age_ms) {
+                *oldest_age_ms = now_ms - since;
+                *oldest_index = i;
+            }
+        }
+        return n;
+    }
+
+private:
+    struct Entry {
+        std::atomic<HResult> hr{kHrPending};
+        std::atomic<bool> done{false};
+        std::atomic<int64_t> pending_since_ms{0};  // EnqueueStatus time while pending (diagnostics)
+    };
+    uint32_t capacity_;
+    std::unique_ptr<Entry[]> entries_;
+};
+
+class DStorageFile final : public com::ComObject {
+public:
+    static constexpr const char* kComClassName = "XCRDAPI.IDStorageFile";
+
+    DStorageFile(Pg6IDStorageFile* host, std::u16string path) : host_(host), path_(std::move(path)) {}
+    ~DStorageFile() override {
+        if (host_ != nullptr) {
+            host_->Release();
+        }
+    }
+
+    // slot 3
+    void Close() {
+        closed_.store(true, std::memory_order_relaxed);
+        host_->Close();
+    }
+
+    // slot 4
+    HResult GetFileInformation(GuestPtr<ByHandleFileInformation> out) {
+        if (out.is_null()) {
+            return com::E_POINTER_HR;
+        }
+        Pg6DStorageFileInfo info{};
+        const HResult hr = host_->GetFileInformation(&info);
+        if (gdk::failed(hr)) {
+            return hr;
+        }
+        ByHandleFileInformation bh{};
+        bh.file_attributes = 0x1u | 0x80u;  // FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL (game data)
+        bh.file_size_high = static_cast<uint32_t>(info.file_size >> 32);
+        bh.file_size_low = static_cast<uint32_t>(info.file_size);
+        bh.number_of_links = 1;
+        uint64_t h = 1469598103934665603ull;  // FNV-1a of the path: stable file index
+        for (char16_t c : path_) {
+            h = (h ^ static_cast<uint16_t>(c)) * 1099511628211ull;
+        }
+        bh.file_index_high = static_cast<uint32_t>(h >> 32);
+        bh.file_index_low = static_cast<uint32_t>(h);
+        return out.write(bh) ? kOk : com::E_POINTER_HR;
+    }
+
+    Pg6IDStorageFile* host() const { return host_; }
+    const std::u16string& path() const { return path_; }
+
+private:
+    Pg6IDStorageFile* host_;
+    std::u16string path_;
+    std::atomic<bool> closed_{false};
+};
+
+class DStorageQueue;
+
+
+// Worker pool executing submitted queue batches and intra-batch parallel work (one queue's fence
+// order is owned by one worker at a time, while independent spans and compressed chunks within a
+// batch fan out across idle workers on the same pool).
+class Scheduler {
+public:
+    static constexpr uint32_t kDefaultIdleRetireTimeoutMs = 2000u;
+
+    void post(com::Ref<DStorageQueue> queue);
+    void shutdown();
+    uint32_t active_worker_count() const noexcept {
+        return active_worker_count_.load(std::memory_order_acquire);
+    }
+    void set_idle_retire_timeout_ms(uint32_t timeout_ms) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            idle_retire_timeout_ms_ = timeout_ms > 0u ? timeout_ms : kDefaultIdleRetireTimeoutMs;
+            ++timeout_gen_;
+        }
+        cv_.notify_all();
+    }
+
+    // Runs `fn(index, worker_reader)` for every index in [0, count) across the worker pool.
+    // The calling worker participates directly so progress is guaranteed even when all other
+    // workers are busy (or worker_threads == 1).
+    // Two-level DAG: `is_leaf == false` (Level 1: spans) may invoke nested `is_leaf == true`
+    // (Level 2: per-chunk deliver); leaf tasks must never invoke `run_parallel`.
+    template <typename Fn>
+    void run_parallel(size_t count, HostReader& caller_reader, bool is_leaf, Fn&& fn) {
+        if (count == 0u) {
+            return;
+        }
+        if (count == 1u || counters().worker_threads.load(std::memory_order_relaxed) <= 1u) {
+            for (size_t i = 0; i < count; ++i) {
+                fn(i, caller_reader);
+            }
+            return;
+        }
+        struct Thunk {
+            std::remove_reference_t<Fn>* fn;
+            static void call(void* ctx, size_t idx, HostReader& r) {
+                (*static_cast<Thunk*>(ctx)->fn)(idx, r);
+            }
+        } thunk{&fn};
+        run_parallel_impl(count, caller_reader, is_leaf, &Thunk::call, &thunk);
+    }
+
+    ~Scheduler();
+
+private:
+    static constexpr uint32_t kMaxWorkers =
+#ifdef __EMSCRIPTEN__
+        4u;
+#else
+        16u;
+#endif
+
+    struct ParallelJob {
+        using Fn = void (*)(void* ctx, size_t index, HostReader& reader);
+        Fn fn = nullptr;
+        void* ctx = nullptr;
+        size_t count = 0;
+        bool is_leaf = false;
+        std::atomic<size_t> next{0};
+        std::atomic<uint32_t> active_helpers{0};
+    };
+
+    static uint32_t configured_worker_limit() noexcept {
+        return std::clamp<uint32_t>(counters().worker_threads.load(std::memory_order_relaxed), 1u, kMaxWorkers);
+    }
+    void spawn_workers_locked(size_t target);
+    void worker();
+    void run_parallel_impl(size_t count,
+                           HostReader& caller_reader,
+                           bool is_leaf,
+                           ParallelJob::Fn fn,
+                           void* ctx);
+    ParallelJob* claim_job_locked(bool leaf_only);
+    void run_helper_job(ParallelJob* job, HostReader& reader, const ParallelJob* stop_when_idle);
+
+    static constexpr auto kIdleTrimTimeout = std::chrono::milliseconds(250);
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    CircularRing<com::Ref<DStorageQueue>> ready_;
+    std::vector<ParallelJob*> active_jobs_;
+    std::vector<std::thread> threads_;
+    std::vector<std::thread> retired_;
+    size_t idle_workers_ = 0;
+    uint32_t idle_retire_timeout_ms_ = kDefaultIdleRetireTimeoutMs;
+    uint64_t timeout_gen_ = 0;
+    std::atomic<uint32_t> active_worker_count_{0};
+    std::atomic<bool> has_ready_queue_{false};
+    bool stop_ = false;
+};
+
+Scheduler& scheduler() {
+    static Scheduler s;
+    return s;
+}
+
+
+class DStorageQueue final : public com::ComObject {
+public:
+    static constexpr const char* kComClassName = "XCRDAPI.IDStorageQueue";
+
+    DStorageQueue(const DStorageQueueDesc& desc, std::string name) : desc_(desc), name_(std::move(name)) {
+        capacity_ = desc.capacity;
+        const size_t initial_reserve = std::min<size_t>(capacity_, 64u);
+        pending_.reserve(initial_reserve);
+        batch_.reserve(initial_reserve);
+        counters().live_queues.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(registry().mutex);
+        registry().queues.insert(this);
+    }
+
+    ~DStorageQueue() override {
+        {
+            std::lock_guard<std::mutex> lock(registry().mutex);
+            registry().queues.erase(this);
+        }
+        // Unsubmitted entries never run: their status entries must not stay pending forever.
+        for (Item& item : pending_) {
+            abort_item(item);
+        }
+        if (error_event_ != 0) {
+            win32::CloseHandle(error_event_);
+        }
+        counters().live_queues.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    // slot 3
+    void EnqueueRequest(GuestPtr<DStorageRequest> request) {
+        Item item;
+        item.kind = Item::Request;
+        if (!request.read(item.req)) {
+            diag("XCRDAPI: EnqueueRequest with unreadable request " + hex64(request.va()));
+            item.error = com::E_INVALIDARG_HR;
+        } else if (!parse_dstorage_options(item.req.options).source_memory) {
+            auto file = com::InterfaceArg<DStorageFile>::resolve(item.req.source);
+            if (!file) {
+                diag_once(once().bad_request, "XCRDAPI: EnqueueRequest source " + hex64(item.req.source) +
+                                                  " is not an IDStorageFile");
+                item.error = com::E_INVALIDARG_HR;
+            } else {
+                item.file = std::move(file);
+            }
+        }
+        enqueue(std::move(item));
+    }
+
+    // slot 4
+    void EnqueueStatus(com::InterfaceArg<DStorageStatusArray> array, uint32_t index) {
+        if (!array) {
+            diag("XCRDAPI: EnqueueStatus with invalid status array " + hex64(array.va()));
+            return;
+        }
+        if (index >= array->capacity()) {
+            diag("XCRDAPI: EnqueueStatus index " + std::to_string(index) + " out of range");
+            return;
+        }
+        Item item;
+        item.kind = Item::Status;
+        item.status = array;
+        item.index = index;
+        array->mark_pending(index);
+        enqueue(std::move(item));
+    }
+
+    // slot 5 (never called by the title): a Win32 event handle is set when every earlier request
+    // has completed. The PC API passes an ID3D12Fence* here; anything that is not an event handle
+    // is reported and ignored.
+    void EnqueueSignal(uint64_t event_or_fence, uint64_t value) {
+        Item item;
+        item.kind = Item::Signal;
+        item.signal = event_or_fence;
+        item.value = value;
+        enqueue(std::move(item));
+    }
+
+    // slot 6
+    void Submit() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        submit_locked();
+    }
+
+    // slot 7
+    void CancelRequestsWithTag(uint64_t mask, uint64_t value) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto mark = [&](Item& item) {
+            if (item.kind == Item::Request && (item.req.cancellation_tag & mask) == value) {
+                item.cancelled = true;
+            }
+        };
+        std::for_each(pending_.begin(), pending_.end(), mark);
+        submitted_.for_each(mark);
+    }
+
+    // slot 8
+    void Close() {
+        std::vector<Item> dropped;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (closed_) {
+                return;
+            }
+            closed_ = true;
+            dropped.swap(pending_);
+            if (waiters_ > 0) {
+                cv_.notify_all();
+            }
+            if (!submitted_.empty() || in_flight_ != 0) {
+                ++waiters_;
+                cv_.wait(lock, [&] { return submitted_.empty() && in_flight_ == 0; });
+                --waiters_;
+            }
+        }
+        for (Item& item : dropped) {
+            abort_item(item);
+        }
+    }
+
+    // slot 9
+    uint64_t GetErrorEvent() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (error_event_ == 0) {
+            error_event_ = win32::CreateEventW(nullptr, true, error_.failure_count != 0, nullptr);
+        }
+        return error_event_;
+    }
+
+    // slot 10
+    void RetrieveErrorRecord(GuestPtr<DStorageErrorRecord> out) {
+        DStorageErrorRecord record{};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            record = error_;
+            error_ = DStorageErrorRecord{};
+            if (error_event_ != 0) {
+                win32::ResetEvent(error_event_);
+            }
+        }
+        if (!out.is_null() && !out.write(record)) {
+            diag("XCRDAPI: RetrieveErrorRecord with unwritable record " + hex64(out.va()));
+        }
+    }
+
+    // slot 11
+    void Query(GuestPtr<DStorageQueueInfo> out) {
+        DStorageQueueInfo info{};
+        info.desc = desc_;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const size_t used = occupancy_locked();
+            info.empty_slot_count = static_cast<uint16_t>(used >= capacity_ ? 0 : capacity_ - used);
+            // Auto-submit happens only when an enqueue finds the queue full.
+            info.request_count_until_auto_submit = info.empty_slot_count;
+        }
+        if (!out.is_null()) {
+            out.write(info);
+        }
+    }
+
+    // Worker side: runs the submitted entries up to and including the next fence. Returns true
+    // when more submitted work remains.
+    bool run_batch(HostReader& reader);
+
+    // "'name' pending P submitted S in flight F scheduled 0|1" (or "busy" if its lock is held).
+    std::string debug_state() {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            return "'" + name_ + "' busy";
+        }
+        return "'" + name_ + "' pending " + std::to_string(pending_.size()) + " submitted " +
+               std::to_string(submitted_.size()) + " in flight " + std::to_string(in_flight_) + " scheduled " +
+               (scheduled_ ? "1" : "0") + (closed_ ? " closed" : "");
+    }
+
+private:
+    struct Item {
+        enum Kind : uint8_t { Request, Status, Signal } kind = Request;
+        DStorageRequest req{};
+        com::InterfaceArg<DStorageFile> file;  // pins the host object (no COM reference)
+        com::InterfaceArg<DStorageStatusArray> status;
+        uint32_t index = 0;
+        uint64_t signal = 0;
+        uint64_t value = 0;
+        HResult error = kOk;  // found at enqueue time
+        bool cancelled = false;
+        int64_t enqueued_ms = 0;  // PG6_AUDIO_TRACE: request latency
+    };
+
+    size_t occupancy_locked() const { return pending_.size() + submitted_.size() + in_flight_; }
+
+    void abort_item(Item& item) {
+        if (item.kind == Item::Status && item.status) {
+            item.status->complete(item.index, kHrAbort);
+        } else if (item.kind == Item::Request) {
+            counters().requests_cancelled.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    // Work starts only at Submit: the title fills a request's page list after EnqueueRequest and
+    // before its own Submit, so running earlier writes into stale pages. The one exception is an
+    // enqueue that finds the queue full, which must submit to make progress.
+    void enqueue(Item&& item) {
+        item.enqueued_ms = audio_trace_enabled() ? trace_now_ms() : 0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!closed_ && occupancy_locked() >= capacity_) {
+            if (!pending_.empty()) {
+                submit_locked();  // a full queue must make progress
+            }
+            ++waiters_;
+            cv_.wait(lock);
+            --waiters_;
+        }
+        if (closed_) {
+            lock.unlock();
+            diag_once(once().closed_queue, "XCRDAPI: enqueue on a closed queue '" + name_ + "'");
+            abort_item(item);
+            return;
+        }
+        pending_.push_back(std::move(item));
+    }
+
+    void submit_locked() {
+        if (closed_ || pending_.empty()) {
+            return;
+        }
+        counters().submits.fetch_add(1, std::memory_order_relaxed);
+        for (Item& item : pending_) {
+            submitted_.push_back(std::move(item));
+        }
+        pending_.clear();
+        if (!scheduled_) {
+            scheduled_ = true;
+            scheduler().post(com::Ref<DStorageQueue>::share(this));
+        }
+    }
+
+    void record_failure(const Item& item, HResult hr, uint32_t command) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (error_.failure_count++ == 0) {
+            error_.hresult = hr;
+            error_.command_type = command;
+            if (item.kind == Item::Request) {
+                error_.request = item.req;
+                if (item.file) {
+                    const std::u16string& p = item.file->path();
+                    const size_t n = std::min<size_t>(p.size(), 259);
+                    std::memcpy(error_.filename, p.data(), n * sizeof(char16_t));
+                }
+                std::string name;
+                read_guest_string<char>(item.req.name, 259, &name);
+                std::memcpy(error_.request_name, name.data(), std::min<size_t>(name.size(), 259));
+            }
+        }
+        if (error_event_ != 0) {
+            win32::SetEvent(error_event_);
+        }
+    }
+
+    // Executes the requests of one batch (worker thread, fanning out across the pool); returns per-request results.
+    void execute(HostReader& reader, std::vector<Item>& items, std::vector<HResult>& results);
+    HResult deliver(const Item& item,
+                    const uint8_t* data,
+                    size_t len,
+                    HostReader& reader,
+                    const bcpack::Tables* bcpack_tables);
+    HResult write_destination(const DStorageRequest& r, const uint8_t* data, size_t len);
+
+    DStorageQueueDesc desc_;
+    std::string name_;
+    size_t capacity_ = 0;
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<Item> pending_;
+    CircularRing<Item> submitted_;
+    std::vector<Item> batch_;  // worker-only reusable batch vector (zero per-batch allocs)
+    size_t in_flight_ = 0;
+    uint32_t waiters_ = 0;
+    bool scheduled_ = false;
+    bool closed_ = false;
+    DStorageErrorRecord error_{};
+    uint64_t error_event_ = 0;
+
+    HResult hr_since_fence_ = kOk;  // worker-only (a queue runs on one worker at a time)
+};
+
+
+Scheduler::~Scheduler() {
+    shutdown();
+}
+
+void Scheduler::spawn_workers_locked(size_t target) {
+    const uint32_t limit = configured_worker_limit();
+    if (target > limit) {
+        target = limit;
+    }
+    while (threads_.size() < target) {
+        ++idle_workers_;
+        threads_.emplace_back([this] { worker(); });
+    }
+    active_worker_count_.store(static_cast<uint32_t>(threads_.size()), std::memory_order_release);
+}
+
+void Scheduler::post(com::Ref<DStorageQueue> queue) {
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!retired_.empty()) {
+            to_join.swap(retired_);
+        }
+        ready_.push_back(std::move(queue));
+        has_ready_queue_.store(true, std::memory_order_relaxed);
+        const uint32_t want = configured_worker_limit();
+        // Spawn workers lazily on demand: 1 worker for a lone sequential batch, growing up to `want`
+        // only when multiple ready queues or intra-batch parallel jobs need extra workers.
+        if (threads_.empty()) {
+            spawn_workers_locked(1u);
+        } else if (ready_.size() > idle_workers_ && threads_.size() < want) {
+            const size_t deficit = ready_.size() - idle_workers_;
+            spawn_workers_locked(std::min<size_t>(want, threads_.size() + deficit));
+        }
+        cv_.notify_one();
+    }
+    for (std::thread& t : to_join) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+}
+
+Scheduler::ParallelJob* Scheduler::claim_job_locked(bool leaf_only) {
+    for (ParallelJob* j : active_jobs_) {
+        if (leaf_only && !j->is_leaf) {
+            continue;
+        }
+        if (j->next.load(std::memory_order_relaxed) < j->count) {
+            j->active_helpers.fetch_add(1, std::memory_order_relaxed);
+            return j;
+        }
+    }
+    return nullptr;
+}
+
+void Scheduler::run_helper_job(ParallelJob* job, HostReader& reader, const ParallelJob* stop_when_idle) {
+    for (;;) {
+        if (stop_when_idle != nullptr &&
+            stop_when_idle->active_helpers.load(std::memory_order_acquire) == 0u) {
+            break;
+        }
+        if (stop_when_idle == nullptr && has_ready_queue_.load(std::memory_order_relaxed)) {
+            break;  // yield back to a newly submitted queue batch
+        }
+        const size_t idx = job->next.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= job->count) {
+            break;
+        }
+        job->fn(job->ctx, idx, reader);
+    }
+    reader.trim_scratch_buffers();
+    // Never dereference `job` after decrementing active_helpers: the owner may destroy it on the
+    // stack as soon as it observes 0.
+    if (job->active_helpers.fetch_sub(1, std::memory_order_acq_rel) == 1u) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        done_cv_.notify_all();
+    }
+}
+
+void Scheduler::run_parallel_impl(size_t count,
+                                  HostReader& caller_reader,
+                                  bool is_leaf,
+                                  ParallelJob::Fn fn,
+                                  void* ctx) {
+    ParallelJob job;
+    job.fn = fn;
+    job.ctx = ctx;
+    job.count = count;
+    job.is_leaf = is_leaf;
+
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!retired_.empty()) {
+            to_join.swap(retired_);
+        }
+        if (active_jobs_.capacity() < 16u) {
+            active_jobs_.reserve(16u);
+        }
+        active_jobs_.push_back(&job);
+        const uint32_t want = configured_worker_limit();
+        if (want > 1u && count > 1u && threads_.size() < want) {
+            const size_t helpers_needed = std::min<size_t>(count - 1u, static_cast<size_t>(want) - 1u);
+            if (helpers_needed > idle_workers_) {
+                const size_t deficit = helpers_needed - idle_workers_;
+                spawn_workers_locked(std::min<size_t>(want, threads_.size() + deficit));
+            }
+        }
+    }
+    cv_.notify_all();
+    if (is_leaf) {
+        done_cv_.notify_all();
+    }
+
+    for (;;) {
+        const size_t idx = job.next.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= count) {
+            break;
+        }
+        fn(ctx, idx, caller_reader);
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        auto it = std::find(active_jobs_.begin(), active_jobs_.end(), &job);
+        if (it != active_jobs_.end()) {
+            active_jobs_.erase(it);
+        }
+        while (job.active_helpers.load(std::memory_order_acquire) != 0u) {
+            if (!is_leaf) {
+                if (ParallelJob* leaf = claim_job_locked(/*leaf_only=*/true)) {
+                    lock.unlock();
+                    run_helper_job(leaf, caller_reader, &job);
+                    lock.lock();
+                    continue;
+                }
+            }
+            done_cv_.wait(lock);
+        }
+    }
+    for (std::thread& t : to_join) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+}
+
+void Scheduler::worker() {
+    playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
+    playgta6::os::name_this_thread(L"pg6-dstorage");
+    HostReader reader;
+    auto idle_since = std::chrono::steady_clock::now();
+    for (;;) {
+        com::Ref<DStorageQueue> queue;
+        ParallelJob* helper_job = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            auto has_work = [&] {
+                if (stop_ || !ready_.empty()) {
+                    return true;
+                }
+                for (ParallelJob* j : active_jobs_) {
+                    if (j->next.load(std::memory_order_relaxed) < j->count) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (!has_work()) {
+                const uint64_t tgen = timeout_gen_;
+                const auto retire_timeout = std::chrono::milliseconds(idle_retire_timeout_ms_);
+                auto wake_pred = [&] { return has_work() || timeout_gen_ != tgen; };
+                if (reader.has_retained_buffers()) {
+                    const auto trim_timeout = std::min(kIdleTrimTimeout, retire_timeout);
+                    const auto trim_deadline = idle_since + trim_timeout;
+                    if (!cv_.wait_until(lock, trim_deadline, wake_pred)) {
+                        lock.unlock();
+                        reader.release_all_buffers();
+                        continue;
+                    }
+                    if (!has_work()) {
+                        continue;
+                    }
+                } else {
+                    const auto retire_deadline = idle_since + retire_timeout;
+                    if (!cv_.wait_until(lock, retire_deadline, wake_pred)) {
+                        if (idle_workers_ > 0) {
+                            --idle_workers_;
+                        }
+                        const auto self_id = std::this_thread::get_id();
+                        for (auto it = threads_.begin(); it != threads_.end(); ++it) {
+                            if (it->get_id() == self_id) {
+                                retired_.push_back(std::move(*it));
+                                threads_.erase(it);
+                                break;
+                            }
+                        }
+                        active_worker_count_.store(static_cast<uint32_t>(threads_.size()),
+                                                   std::memory_order_release);
+                        return;
+                    }
+                    if (!has_work()) {
+                        continue;
+                    }
+                }
+            }
+            if (!ready_.empty()) {
+                queue = ready_.pop_front();
+                has_ready_queue_.store(!ready_.empty(), std::memory_order_relaxed);
+                if (idle_workers_ > 0) {
+                    --idle_workers_;
+                }
+            } else if (stop_) {
+                if (idle_workers_ > 0) {
+                    --idle_workers_;
+                }
+                return;  // stopping, nothing left
+            } else {
+                helper_job = claim_job_locked(/*leaf_only=*/false);
+                if (helper_job != nullptr && idle_workers_ > 0) {
+                    --idle_workers_;
+                }
+            }
+        }
+        if (queue) {
+            if (queue->run_batch(reader)) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ready_.push_back(std::move(queue));
+                has_ready_queue_.store(true, std::memory_order_relaxed);
+                ++idle_workers_;
+                cv_.notify_one();
+            } else {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++idle_workers_;
+            }
+            idle_since = std::chrono::steady_clock::now();
+            // Dropping the reference here may destroy the queue (outside the scheduler lock).
+        } else if (helper_job != nullptr) {
+            run_helper_job(helper_job, reader, nullptr);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++idle_workers_;
+            }
+            idle_since = std::chrono::steady_clock::now();
+        }
+    }
+}
+
+void Scheduler::shutdown() {
+    std::vector<std::thread> threads;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+        threads.swap(threads_);
+        if (!retired_.empty()) {
+            for (std::thread& t : retired_) {
+                threads.push_back(std::move(t));
+            }
+            retired_.clear();
+        }
+        active_worker_count_.store(0u, std::memory_order_release);
+    }
+    cv_.notify_all();
+    done_cv_.notify_all();
+    for (std::thread& t : threads) {
+        if (t.joinable()) {
+            t.join();  // workers drain the ready list first
+        }
+    }
+    CircularRing<com::Ref<DStorageQueue>> left;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        left.swap(ready_);
+        idle_workers_ = 0;
+        has_ready_queue_.store(false, std::memory_order_relaxed);
+        stop_ = false;
+    }
+}
+
+
+bool DStorageQueue::run_batch(HostReader& reader) {
+    std::vector<Item>& batch = batch_;
+    batch.clear();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        while (!submitted_.empty()) {
+            Item item = submitted_.pop_front();
+            const bool fence = item.kind != Item::Request;
+            batch.push_back(std::move(item));
+            if (fence) {
+                break;
+            }
+        }
+        in_flight_ += batch.size();
+    }
+
+    const size_t batch_count = batch.size();
+    if (g_active_batches.fetch_add(1u, std::memory_order_acq_rel) == 0u) {
+        g_worker_busy_since_ms.store(trace_now_ms(), std::memory_order_relaxed);
+    }
+    g_worker_batches.fetch_add(1, std::memory_order_relaxed);
+    std::vector<HResult>& results = reader.results;
+    results.assign(batch_count, kOk);
+    execute(reader, batch, results);
+    for (size_t i = 0; i < batch.size(); ++i) {
+        Item& item = batch[i];
+        if (item.kind == Item::Request) {
+            if (item.cancelled) {
+                counters().requests_cancelled.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            Counters& c = counters();
+            c.requests_completed.fetch_add(1, std::memory_order_relaxed);
+            if (gdk::failed(results[i])) {
+                c.requests_failed.fetch_add(1, std::memory_order_relaxed);
+                record_failure(item, results[i], kDStorageCommandRequest);
+                if (gdk::succeeded(hr_since_fence_)) {
+                    hr_since_fence_ = results[i];
+                }
+            }
+        } else if (item.kind == Item::Status) {
+            item.status->complete(item.index, hr_since_fence_);
+            hr_since_fence_ = kOk;
+        } else {
+            const DStorageFenceSignalHook fence_hook = g_fence_signal_hook.load(std::memory_order_acquire);
+            const bool signaled = item.signal != 0 &&
+                                  (win32::SetEvent(item.signal) ||
+                                   (fence_hook != nullptr && fence_hook(item.signal, item.value)));
+            if (!signaled) {
+                diag_once(once().bad_signal, "XCRDAPI: EnqueueSignal target " + hex64(item.signal) +
+                                                 " is not a Win32 event or registered ID3D12Fence");
+            }
+        }
+    }
+    batch.clear();  // drop file / status references while keeping vector capacity
+    reader.trim_scratch_buffers();
+    reader.trim_batch_vectors();
+    if (g_active_batches.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+        g_worker_busy_since_ms.store(0, std::memory_order_relaxed);
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    in_flight_ -= batch_count;
+    const bool more = !submitted_.empty();
+    if (!more) {
+        scheduled_ = false;
+    }
+    if (waiters_ > 0) {
+        cv_.notify_all();
+    }
+    return more;
+}
+
+// Writes `len` bytes to the request's destination: a guest buffer, or with
+// DestinationIsPhysicalPages the physical pages listed by the guest array at `destination`.
+HResult DStorageQueue::write_destination(const DStorageRequest& r, const uint8_t* data, size_t len) {
+    if (!parse_dstorage_options(r.options).physical_pages) {
+        return com::write_guest(r.destination, data, len) ? kOk : com::E_INVALIDARG_HR;
+    }
+    const uint64_t array = r.destination;
+    auto entry_at = [array](size_t i, uint64_t* entry) { return com::read_guest(array + i * 8, entry, 8); };
+    // destination_reserved: the start offset into the first page (small textures share a page).
+    if (!scarlett::xmem_write_physical_pages(entry_at, data, len, r.destination_reserved)) {
+        diag_once(once().bad_pages, "XCRDAPI: DestinationIsPhysicalPages request: page array " + hex64(array) +
+                                        " names no live physical pages for " + std::to_string(len) + " bytes");
+        return com::E_INVALIDARG_HR;
+    }
+    return kOk;
+}
+
+HResult DStorageQueue::deliver(const Item& item,
+                               const uint8_t* data,
+                               size_t len,
+                               HostReader& reader,
+                               const bcpack::Tables* bcpack_tables) {
+    const DStorageRequest& r = item.req;
+    const DStorageOptions opts = parse_dstorage_options(r.options);
+    if (!opts.compressed()) {
+        const HResult hr = write_destination(r, data, len);
+        if (gdk::succeeded(hr)) {
+            counters().bytes_delivered.fetch_add(len, std::memory_order_relaxed);
+        }
+        return hr;
+    }
+    const bool unpack_bc = opts.bcpack_mode != 0;
+    // zlib and BCPack together: the console inflates first (to uncompressed_size bytes, the
+    // intermediate size), then unpacks the BC blocks into the destination.
+    if (unpack_bc && opts.zlib) {
+        size_t produced = 0;
+        if (!reader.intermediate.resize(r.uncompressed_size)) {
+            return com::E_OUTOFMEMORY_HR;
+        }
+        const InflateStatus st = r.uncompressed_size == 0
+                                     ? InflateStatus::OutputTooSmall
+                                     : inflate_stream_with_workspace(reader.inflate_ws, data, len,
+                                                                     reader.intermediate.data(),
+                                                                     reader.intermediate.size(), &produced);
+        if (st != InflateStatus::Ok) {
+            diag_once(once().inflate_failed, "XCRDAPI: zlib stage of a zlib+BCPack request failed (status " +
+                                                 std::to_string(static_cast<int>(st)) + ", intermediate size " +
+                                                 std::to_string(r.uncompressed_size) + ")");
+            return kHrInvalidData;
+        }
+        reader.intermediate.resize(produced);
+        data = reader.intermediate.data();
+        len = reader.intermediate.size();
+    }
+    const size_t expected =
+        unpack_bc ? r.destination_size : (r.uncompressed_size != 0 ? r.uncompressed_size : r.destination_size);
+    guest_window::WritePin window_pin;
+    uint8_t* out = nullptr;
+    if (!opts.physical_pages) {
+        if (guest_window::translated(r.destination)) {
+            window_pin = guest_window::WritePin(r.destination, expected);
+        }
+        out = static_cast<uint8_t*>(com::guest_to_host(r.destination, expected));
+        if (out == nullptr) {
+            window_pin.release();
+        }
+    }
+    const bool used_scratch = (out == nullptr);
+    if (used_scratch) {
+        if (!reader.scratch.resize(expected)) {
+            return com::E_OUTOFMEMORY_HR;
+        }
+        out = reader.scratch.data();
+    }
+    const os::HostWriteScope host_write(used_scratch ? nullptr : out, used_scratch ? 0u : expected);
+    if (unpack_bc) {
+        const bcpack::DecodeStatus st = bcpack_tables != nullptr
+                                            ? bcpack::decode(*bcpack_tables, opts.bcpack_mode, data, len, out, expected)
+                                            : bcpack::DecodeStatus::Unsupported;
+        if (st != bcpack::DecodeStatus::Ok) {
+            diag_once(once().bcpack_failed, "XCRDAPI: BCPack request (mode " + std::to_string(opts.bcpack_mode) +
+                                                ", " + std::to_string(len) + " -> " + std::to_string(expected) +
+                                                " bytes) failed: " + bcpack::decode_status_name(st));
+            return kHrInvalidData;
+        }
+        counters().bcpack_decoded.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        size_t produced = 0;
+        const InflateStatus st = inflate_stream_with_workspace(reader.inflate_ws, data, len, out, expected, &produced);
+        if (st != InflateStatus::Ok || produced != expected) {
+            diag_once(once().inflate_failed, "XCRDAPI: zlib request failed (status " +
+                                                 std::to_string(static_cast<int>(st)) + ", produced " +
+                                                 std::to_string(produced) + " of " + std::to_string(expected) + ")");
+            return kHrInvalidData;
+        }
+    }
+    if (used_scratch) {
+        const HResult hr = write_destination(r, out, expected);
+        if (gdk::failed(hr)) {
+            return hr;
+        }
+    } else {
+        guest_window::mark_written(r.destination, expected);  // O37: inflated in place
+    }
+    counters().decompressed_requests.fetch_add(1, std::memory_order_relaxed);
+    counters().bytes_delivered.fetch_add(expected, std::memory_order_relaxed);
+    return kOk;
+}
+
+void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::vector<HResult>& results) {
+    std::vector<size_t>& mem_reads = reader.mem_reads;
+    std::vector<size_t>& file_reads = reader.file_reads;
+    std::vector<HostReader::ReadSpan>& spans = reader.spans;
+    mem_reads.clear();
+    file_reads.clear();
+    spans.clear();
+
+    // Fetch active BCPack tables at most once per batch instead of twice per BCPack request.
+    std::shared_ptr<const bcpack::Tables> batch_bcpack_tables;
+    bool bcpack_tables_loaded = false;
+    auto get_bcpack_tables = [&]() -> const bcpack::Tables* {
+        if (!bcpack_tables_loaded) {
+            batch_bcpack_tables = bcpack::active_tables();
+            bcpack_tables_loaded = true;
+        }
+        return batch_bcpack_tables.get();
+    };
+
+    for (size_t i = 0; i < items.size(); ++i) {
+        Item& item = items[i];
+        if (item.kind != Item::Request || item.cancelled) {
+            continue;
+        }
+        if (gdk::failed(item.error)) {
+            results[i] = item.error;
+            continue;
+        }
+        const DStorageRequest& r = item.req;
+        const DStorageOptions opts = parse_dstorage_options(r.options);
+        if (opts.unknown_bits != 0) {
+            diag_once(once().bad_options, "XCRDAPI: request options " + hex64(r.options) + " use unsupported bits " +
+                                              hex64(opts.unknown_bits));
+            results[i] = com::E_NOTIMPL_HR;
+            continue;
+        }
+        if (opts.bcpack_mode != 0) {
+            const uint64_t n = counters().bcpack_requests.fetch_add(1, std::memory_order_relaxed) + 1;
+            const bcpack::Tables* tables = get_bcpack_tables();
+            if (tables == nullptr || !bcpack::supports(*tables, opts.bcpack_mode)) {
+                if ((n & (n - 1)) == 0) {  // the 1st, 2nd, 4th, ... (they fail by the hundred: say which)
+                    std::string name;
+                    read_guest_string(r.name, 96, &name);
+                    const std::string why =
+                        tables == nullptr ? "no BCPack tables are loaded: pass --bcpack-tables <file> or set "
+                                            "PLAYGTA6_BCPACK_TABLES (the repository does not ship them; docs/BCPACK.md)"
+                                          : "the loaded BCPack tables cannot decode mode " + std::to_string(opts.bcpack_mode) +
+                                                " (they support: " + bcpack::supported_formats(*tables) +
+                                                "; BC2 has no BCPack decoder)";
+                    diag("XCRDAPI: request options " + hex64(r.options) + " ask for BCPack (mode " +
+                         std::to_string(opts.bcpack_mode) + ", " + std::to_string(r.source_size) + " -> " +
+                         std::to_string(r.destination_size) + " bytes, request '" + name + "'); " + why +
+                         ", failing with E_NOTIMPL (BCPack request " + std::to_string(n) + ")");
+                }
+                results[i] = com::E_NOTIMPL_HR;
+                continue;
+            }
+        }
+        if (opts.physical_pages) {
+            counters().physical_page_requests.fetch_add(1, std::memory_order_relaxed);
+        }
+        const size_t out_size = opts.bcpack_mode != 0 ? r.destination_size
+                                : !opts.zlib
+                                    ? r.source_size
+                                    : (r.uncompressed_size != 0 ? r.uncompressed_size : r.destination_size);
+        if ((out_size != 0 && r.destination == 0) || out_size > r.destination_size) {
+            diag_once(once().bad_request, "XCRDAPI: request destination " + hex64(r.destination) + " size " +
+                                              std::to_string(r.destination_size) + " cannot take " +
+                                              std::to_string(out_size) + " bytes");
+            results[i] = com::E_INVALIDARG_HR;
+            continue;
+        }
+        if (r.source_size == 0) {
+            continue;  // nothing to transfer
+        }
+        if (opts.source_memory) {
+            mem_reads.push_back(i);
+        } else {
+            file_reads.push_back(i);
+        }
+    }
+
+    const bcpack::Tables* const tables = batch_bcpack_tables.get();
+
+    // Memory-source requests: execute in parallel across the worker pool when a batch has multiple.
+    if (!mem_reads.empty()) {
+        auto run_mem = [&](size_t idx, HostReader& worker_reader) {
+            const size_t i = mem_reads[idx];
+            const Item& item = items[i];
+            const DStorageRequest& r = item.req;
+            const DStorageOptions opts = parse_dstorage_options(r.options);
+            const size_t out_size = opts.bcpack_mode != 0 ? r.destination_size
+                                    : !opts.zlib
+                                        ? r.source_size
+                                        : (r.uncompressed_size != 0 ? r.uncompressed_size : r.destination_size);
+            // Fast path: read directly from contiguous guest memory when source and destination
+            // ranges do not overlap (avoids copying megabytes into staging before inflate/copy).
+            const bool disjoint =
+                !opts.physical_pages &&
+                ((r.source <= r.destination && (r.destination - r.source) >= r.source_size) ||
+                 (r.destination <= r.source && (r.source - r.destination) >= out_size));
+            const auto* direct_src =
+                disjoint ? static_cast<const uint8_t*>(com::guest_to_host(r.source, r.source_size)) : nullptr;
+            if (direct_src != nullptr) {
+                results[i] = deliver(item, direct_src, r.source_size, worker_reader, tables);
+                return;
+            }
+            if (!worker_reader.staging.resize(r.source_size)) {
+                results[i] = com::E_OUTOFMEMORY_HR;
+                return;
+            }
+            if (!com::read_guest(r.source, worker_reader.staging.data(), worker_reader.staging.size())) {
+                results[i] = com::E_INVALIDARG_HR;
+                return;
+            }
+            results[i] = deliver(item, worker_reader.staging.data(), worker_reader.staging.size(),
+                                 worker_reader, tables);
+        };
+        if (mem_reads.size() >= 2u) {
+            scheduler().run_parallel(mem_reads.size(), reader, /*is_leaf=*/true, run_mem);
+        } else {
+            run_mem(0u, reader);
+        }
+    }
+
+    // File reads: sorted by (file, offset), nearby ranges of one file coalesced into spans.
+    if (!file_reads.empty()) {
+        std::sort(file_reads.begin(), file_reads.end(), [&](size_t a, size_t b) {
+            const Item& x = items[a];
+            const Item& y = items[b];
+            if (x.file.get() != y.file.get()) {
+                return x.file.get() < y.file.get();
+            }
+            return x.req.source_offset < y.req.source_offset;
+        });
+        const uint64_t max_gap = counters().max_gap.load(std::memory_order_relaxed);
+        const uint64_t max_span = std::min(counters().max_span.load(std::memory_order_relaxed),
+                                           counters().staging_size.load(std::memory_order_relaxed));
+
+        size_t g = 0;
+        while (g < file_reads.size()) {
+            const Item& head = items[file_reads[g]];
+            const uint64_t start = head.req.source_offset;
+            uint64_t end = start + head.req.source_size;
+            size_t h = g + 1;
+            while (h < file_reads.size() && max_span != 0) {
+                const Item& next = items[file_reads[h]];
+                if (next.file.get() != head.file.get() ||
+                    (next.req.source_offset > end && (next.req.source_offset - end) > max_gap)) {
+                    break;
+                }
+                const uint64_t new_end = std::max(end, next.req.source_offset + next.req.source_size);
+                if (new_end - start > max_span) {
+                    break;
+                }
+                end = new_end;
+                ++h;
+            }
+            spans.push_back(HostReader::ReadSpan{g, h, start, end - start});
+            g = h;
+        }
+
+        auto read_single = [&](HostReader& worker_reader, size_t i) -> HResult {
+            const Item& item = items[i];
+            const DStorageRequest& r = item.req;
+            const DStorageOptions opts = parse_dstorage_options(r.options);
+            const bool plain = !opts.compressed() && !opts.physical_pages;
+            if (plain) {
+                guest_window::WritePin window_pin;
+                if (guest_window::translated(r.destination)) {
+                    window_pin = guest_window::WritePin(r.destination, r.source_size);
+                }
+                void* direct = com::guest_to_host(r.destination, r.source_size);
+                if (direct != nullptr) {
+                    const HResult hr = worker_reader.read(item.file->host(), r.source_offset, direct, r.source_size);
+                    guest_window::mark_written(r.destination, static_cast<size_t>(r.source_size));  // O37
+                    if (gdk::succeeded(hr)) {
+                        counters().bytes_delivered.fetch_add(r.source_size, std::memory_order_relaxed);
+                    }
+                    return hr;
+                }
+            }
+            if (!worker_reader.staging.resize(r.source_size)) {
+                return com::E_OUTOFMEMORY_HR;
+            }
+            const HResult hr =
+                worker_reader.read(item.file->host(), r.source_offset, worker_reader.staging.data(), r.source_size);
+            return gdk::failed(hr) ? hr
+                                   : deliver(item, worker_reader.staging.data(), r.source_size, worker_reader, tables);
+        };
+
+        // Level-1 parallel span execution: each span reads into its worker's own staging buffer
+        // (overlapping HTTPFS lanes concurrently across workers) and fans out Level-2 leaf
+        // decompression/delivery across idle workers while keeping staging immutable.
+        auto run_span = [&](size_t span_idx, HostReader& worker_reader) {
+            const HostReader::ReadSpan& span = spans[span_idx];
+            const size_t span_count = span.end - span.begin;
+            if (span_count == 1u) {
+                results[file_reads[span.begin]] = read_single(worker_reader, file_reads[span.begin]);
+                return;
+            }
+            const Item& head = items[file_reads[span.begin]];
+            if (!worker_reader.staging.resize(static_cast<size_t>(span.length))) {
+                for (size_t k = span.begin; k < span.end; ++k) {
+                    results[file_reads[k]] = read_single(worker_reader, file_reads[k]);
+                }
+                return;
+            }
+            const HResult hr = worker_reader.read(head.file->host(), span.start, worker_reader.staging.data(),
+                                                  static_cast<uint32_t>(span.length));
+            if (gdk::failed(hr)) {
+                // One of the ranges is bad (e.g. past the end): attribute errors request by request.
+                for (size_t k = span.begin; k < span.end; ++k) {
+                    results[file_reads[k]] = read_single(worker_reader, file_reads[k]);
+                }
+                return;
+            }
+            counters().coalesced_requests.fetch_add(span_count, std::memory_order_relaxed);
+            size_t compressed_in_span = 0;
+            for (size_t k = span.begin; k < span.end; ++k) {
+                if (parse_dstorage_options(items[file_reads[k]].req.options).compressed()) {
+                    ++compressed_in_span;
+                }
+            }
+            const uint8_t* const span_bytes = worker_reader.staging.data();
+            auto deliver_one = [&](size_t offset_in_span, HostReader& deliver_reader) {
+                const size_t req_idx = file_reads[span.begin + offset_in_span];
+                const Item& item = items[req_idx];
+                results[req_idx] = deliver(item, span_bytes + (item.req.source_offset - span.start),
+                                           item.req.source_size, deliver_reader, tables);
+            };
+            if (compressed_in_span >= 2u || (span_count >= 8u && span.length >= 256u * 1024u)) {
+                scheduler().run_parallel(span_count, worker_reader, /*is_leaf=*/true, deliver_one);
+            } else {
+                for (size_t k = 0; k < span_count; ++k) {
+                    deliver_one(k, worker_reader);
+                }
+            }
+        };
+
+        if (spans.size() >= 2u) {
+            scheduler().run_parallel(spans.size(), reader, /*is_leaf=*/false, run_span);
+        } else {
+            run_span(0u, reader);
+        }
+    }
+
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (gdk::failed(results[i]) && items[i].kind == Item::Request && !items[i].cancelled) {
+            diag_once(once().read_failed, "XCRDAPI: request failed with " + hr_text(results[i]));
+        }
+        if (items[i].kind == Item::Request && items[i].file && audio_trace_enabled()) {
+            trace_audio_request(items[i].file->path(), items[i].req, results[i], items[i].enqueued_ms);
+        }
+    }
+}
+
+class DStorageFactory final : public com::ComObject {
+public:
+    static constexpr const char* kComClassName = "XCRDAPI.IDStorageFactory";
+
+    explicit DStorageFactory(Pg6IDStorageFactory* host) : host_(host) {}
+    ~DStorageFactory() override {
+        if (host_ != nullptr) {
+            host_->Release();
+        }
+    }
+
+    HResult OpenFile(GuestPtr<char16_t> path, const Guid& riid, OutPtr ppv);
+    HResult CreateStatusArray(uint32_t capacity, GuestPtr<char> name, const Guid& riid, OutPtr ppv);
+    HResult SetStagingBufferSize(uint32_t size);
+    HResult CreateQueue(GuestPtr<DStorageQueueDesc> desc, const Guid& riid, OutPtr ppv);
+
+private:
+    Pg6IDStorageFactory* host_;
+};
+
+// ---------------------------------------------------------------------------
+// Interface declarations (slot tables from the evidence in the header)
+// ---------------------------------------------------------------------------
+
+
+template <size_t N>
+struct SlotTable {
+    com::MethodDesc slots[N];
+};
+
+// Methods for slots 3..3+N-1 from {slot, desc} pairs; gaps are unnamed logging stubs.
+template <size_t N>
+constexpr SlotTable<N> slot_table(std::initializer_list<std::pair<uint32_t, com::MethodDesc>> entries) {
+    SlotTable<N> table{};
+    for (const auto& [slot, desc] : entries) {
+        table.slots[slot - 3] = desc;
+    }
+    return table;
+}
+
+using FM = com::Methods<DStorageFactory>;
+constexpr auto kFactoryTable = slot_table<8>({
+    {4, FM::method<&DStorageFactory::OpenFile>("OpenFile")},
+    {5, FM::method<&DStorageFactory::CreateStatusArray>("CreateStatusArray")},
+    {8, FM::method<&DStorageFactory::SetStagingBufferSize>("SetStagingBufferSize")},
+    {10, FM::method<&DStorageFactory::CreateQueue>("CreateQueue")},
+});
+constexpr auto kIFactory = com::declare_interface<DStorageFactory>("XCRDAPI.IDStorageFactory", kIidDStorageFactory,
+                                                                   kFactoryTable.slots, {.slot_count = 24});
+
+using QM = com::Methods<DStorageQueue>;
+constexpr com::MethodDesc kQueueMethods[] = {
+    QM::method<&DStorageQueue::EnqueueRequest>("EnqueueRequest"),               // 3
+    QM::method<&DStorageQueue::EnqueueStatus>("EnqueueStatus"),                 // 4
+    QM::method<&DStorageQueue::EnqueueSignal>("EnqueueSignal"),                 // 5
+    QM::method<&DStorageQueue::Submit>("Submit"),                               // 6
+    QM::method<&DStorageQueue::CancelRequestsWithTag>("CancelRequestsWithTag"), // 7
+    QM::method<&DStorageQueue::Close>("Close"),                                 // 8
+    QM::method<&DStorageQueue::GetErrorEvent>("GetErrorEvent"),                 // 9
+    QM::method<&DStorageQueue::RetrieveErrorRecord>("RetrieveErrorRecord"),     // 10
+    QM::method<&DStorageQueue::Query>("Query"),                                 // 11
+};
+constexpr auto kIQueue = com::declare_interface<DStorageQueue>("XCRDAPI.IDStorageQueue", kIidDStorageQueue,
+                                                               kQueueMethods, {.slot_count = 24});
+
+using SM = com::Methods<DStorageStatusArray>;
+constexpr com::MethodDesc kStatusMethods[] = {
+    SM::method<&DStorageStatusArray::IsComplete>("IsComplete"),  // 3
+    SM::method<&DStorageStatusArray::GetHResult>("GetHResult"),  // 4
+};
+constexpr auto kIStatusArray = com::declare_interface<DStorageStatusArray>(
+    "XCRDAPI.IDStorageStatusArray", kIidDStorageStatusArray, kStatusMethods, {.slot_count = 8});
+
+using FiM = com::Methods<DStorageFile>;
+constexpr com::MethodDesc kFileMethods[] = {
+    FiM::method<&DStorageFile::Close>("Close"),                            // 3
+    FiM::method<&DStorageFile::GetFileInformation>("GetFileInformation"),  // 4
+};
+constexpr auto kIFile =
+    com::declare_interface<DStorageFile>("XCRDAPI.IDStorageFile", kIidDStorageFile, kFileMethods, {.slot_count = 8});
+
+bool iid_is(const Guid& riid, const Guid& iid) {
+    return riid == iid || riid == com::IID_IUnknown_GUID;
+}
+
+
+HResult DStorageFactory::OpenFile(GuestPtr<char16_t> path, const Guid& riid, OutPtr ppv) {
+    if (ppv.is_null() || !ppv.write(0)) {
+        return com::E_POINTER_HR;
+    }
+    if (!iid_is(riid, kIidDStorageFile)) {
+        return com::E_NOINTERFACE_HR;
+    }
+    std::u16string name;
+    if (!read_guest_string<char16_t>(path.va(), 32767, &name) || name.empty()) {
+        return com::E_INVALIDARG_HR;
+    }
+    void* raw = nullptr;
+    const HResult hr = host_->OpenFile(name.c_str(), scarlett::kIidIDStorageFile, &raw);
+    if (audio_trace_enabled()) {
+        std::string utf8;
+        for (char16_t c : name) {
+            utf8.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+        }
+        diag("audio-trace: XCRDAPI OpenFile '" + utf8 + "' -> " + hr_text(hr));
+    }
+    if (gdk::failed(hr)) {
+        return hr;
+    }
+    com::Ref<DStorageFile> file =
+        com::create_object<DStorageFile>(com::implements(kIFile), static_cast<Pg6IDStorageFile*>(raw), std::move(name));
+    if (!file) {
+        return com::E_OUTOFMEMORY_HR;
+    }
+    ppv.write(file.detach(kIFile));
+    return kOk;
+}
+
+HResult DStorageFactory::CreateStatusArray(uint32_t capacity, GuestPtr<char> name, const Guid& riid, OutPtr ppv) {
+    (void)name;
+    if (ppv.is_null() || !ppv.write(0)) {
+        return com::E_POINTER_HR;
+    }
+    if (!iid_is(riid, kIidDStorageStatusArray)) {
+        return com::E_NOINTERFACE_HR;
+    }
+    if (capacity == 0 || capacity > (1u << 20)) {
+        return com::E_INVALIDARG_HR;
+    }
+    com::Ref<DStorageStatusArray> array = com::create_object<DStorageStatusArray>(com::implements(kIStatusArray), capacity);
+    if (!array) {
+        return com::E_OUTOFMEMORY_HR;
+    }
+    ppv.write(array.detach(kIStatusArray));
+    return kOk;
+}
+
+HResult DStorageFactory::SetStagingBufferSize(uint32_t size) {
+    if (size == 0) {
+        return com::E_INVALIDARG_HR;
+    }
+    counters().staging_size.store(size, std::memory_order_relaxed);
+    host_->SetStagingBufferSize(size);  // informational for the host objects; range-checked there
+    return kOk;
+}
+
+HResult DStorageFactory::CreateQueue(GuestPtr<DStorageQueueDesc> desc_ptr, const Guid& riid, OutPtr ppv) {
+    if (ppv.is_null() || !ppv.write(0)) {
+        return com::E_POINTER_HR;
+    }
+    if (!iid_is(riid, kIidDStorageQueue)) {
+        return com::E_NOINTERFACE_HR;
+    }
+    DStorageQueueDesc desc{};
+    if (!desc_ptr.read(desc) || desc.capacity == 0 || desc.source_type > 1) {
+        return com::E_INVALIDARG_HR;
+    }
+    std::string name;
+    read_guest_string<char>(desc.name, 255, &name);
+    com::Ref<DStorageQueue> queue = com::create_object<DStorageQueue>(com::implements(kIQueue), desc, std::move(name));
+    if (!queue) {
+        return com::E_OUTOFMEMORY_HR;
+    }
+    ppv.write(queue.detach(kIQueue));
+    return kOk;
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+
+struct ModuleState {
+    std::mutex mutex;
+    com::Ref<DStorageFactory> factory;
+};
+ModuleState& module_state() {
+    static ModuleState s;
+    return s;
+}
+
+HResult dstorage_get_factory(const Guid& riid, OutPtr ppv) {
+    if (ppv.is_null() || !ppv.write(0)) {
+        return com::E_POINTER_HR;
+    }
+    if (!iid_is(riid, kIidDStorageFactory)) {
+        diag("XCRDAPI: DStorageGetFactory for unknown IID " + com::format_guid(riid));
+        return com::E_NOINTERFACE_HR;
+    }
+    ModuleState& st = module_state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.factory) {
+        Pg6IDStorageFactory* host = acquire_host_factory();
+        if (host == nullptr) {
+            return com::E_FAIL_HR;
+        }
+        st.factory = com::create_object<DStorageFactory>(com::implements(kIFactory), host);
+        if (!st.factory) {
+            return com::E_OUTOFMEMORY_HR;
+        }
+    }
+    com::Ref<DStorageFactory> ref = st.factory;  // the guest's reference
+    ppv.write(ref.detach(kIFactory));
+    return kOk;
+}
+
+struct GuestExport {
+    const char* module;
+    const char* name;
+    uint32_t ordinal;
+    playgta6::guest::HostThunkFn thunk;
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+InflateStatus inflate_stream(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap, size_t* out_len) {
+    thread_local InflateWorkspace ws;
+    return inflate_stream_with_workspace(ws, src, src_len, dst, dst_cap, out_len);
+}
+
+DStorageStats dstorage_stats() {
+    const Counters& c = counters();
+    DStorageStats s;
+    s.requests_completed = c.requests_completed.load();
+    s.requests_failed = c.requests_failed.load();
+    s.requests_cancelled = c.requests_cancelled.load();
+    s.bytes_delivered = c.bytes_delivered.load();
+    s.file_reads = c.file_reads.load();
+    s.coalesced_requests = c.coalesced_requests.load();
+    s.decompressed_requests = c.decompressed_requests.load();
+    s.submits = c.submits.load();
+    s.live_queues = c.live_queues.load();
+    s.physical_page_requests = c.physical_page_requests.load();
+    s.bcpack_requests = c.bcpack_requests.load();
+    s.bcpack_decoded = c.bcpack_decoded.load();
+    return s;
+}
+
+std::string dstorage_debug_state() {
+    const int64_t now = trace_now_ms();
+    const uint32_t active = g_active_batches.load(std::memory_order_acquire);
+    const int64_t busy = active == 0u ? 0 : g_worker_busy_since_ms.load(std::memory_order_relaxed);
+    std::string o = "worker " + (busy == 0 ? std::string("idle") : "busy " + std::to_string(now - busy) + " ms") +
+                    " after " + std::to_string(g_worker_batches.load(std::memory_order_relaxed)) + " batches";
+    std::unique_lock<std::mutex> lock(registry().mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return o + "; registry busy";
+    }
+    for (DStorageQueue* q : registry().queues) {
+        const std::string st = q->debug_state();
+        if (st.find(" pending 0 submitted 0 in flight 0 ") == std::string::npos) {
+            o += "; queue " + st;
+        }
+    }
+    for (DStorageStatusArray* a : registry().arrays) {
+        uint32_t index = 0;
+        int64_t age = -1;
+        const uint32_t n = a->pending_entries(now, &index, &age);
+        if (n != 0) {
+            o += "; status array " + hex64(reinterpret_cast<uintptr_t>(a)) + ": " + std::to_string(n) +
+                 " pending, oldest index " + std::to_string(index) + " for " + std::to_string(age) + " ms";
+        }
+    }
+    return o;
+}
+
+void set_dstorage_fence_signal_hook(DStorageFenceSignalHook hook) {
+    g_fence_signal_hook.store(hook, std::memory_order_release);
+}
+
+void set_dstorage_worker_threads(uint32_t count) {
+#ifdef __EMSCRIPTEN__
+    constexpr uint32_t kMax = 4u;
+#else
+    constexpr uint32_t kMax = 16u;
+#endif
+    counters().worker_threads.store(std::clamp<uint32_t>(count, 1u, kMax), std::memory_order_relaxed);
+}
+
+void dstorage_parallel_for_tests(size_t count, void (*fn)(size_t index)) {
+    HostReader reader;
+    scheduler().run_parallel(count, reader, /*is_leaf=*/false, [fn](size_t index, HostReader&) { fn(index); });
+}
+
+uint32_t dstorage_active_worker_count() {
+    return scheduler().active_worker_count();
+}
+
+void set_dstorage_idle_retire_timeout_ms_for_tests(uint32_t timeout_ms) {
+    scheduler().set_idle_retire_timeout_ms(timeout_ms);
+}
+
+void set_dstorage_coalescing(uint64_t max_gap, uint64_t max_span) {
+    counters().max_gap.store(max_gap, std::memory_order_relaxed);
+    counters().max_span.store(max_span, std::memory_order_relaxed);
+}
+
+void register_xbox_scarlett_guest_exports() {
+    static const GuestExport kExports[] = {
+        {"XCRDAPI.dll", "DStorageGetFactory", 0, &pg6_gthunk_dstorage_get_factory},
+        {"GameInput.dll", "GameInputCreate", 1, &pg6_gthunk_game_input_create},
+        {"xg_xs.dll", "XGCreateTextureComputer", 0, &pg6_gthunk_xg_create_texture_computer},
+        {"xg_xs.dll", "XGSuggestSwizzleMode", 0, &pg6_gthunk_xg_suggest_swizzle_mode},
+        {"AcpHal.dll", "AcpHalCreate", 0, &pg6_gthunk_acp_hal_create},
+        {"chad.dll", "XDspActivate", 0, &pg6_gthunk_xdsp_activate},
+        {"chad.dll", "XDspConnectWithMaximumStreamLimit", 0, &pg6_gthunk_xdsp_connect_with_maximum_stream_limit},
+        {"chad.dll", "XDspDeactivate", 0, &pg6_gthunk_xdsp_deactivate},
+        {"chad.dll", "XDspDisconnect", 0, &pg6_gthunk_xdsp_disconnect},
+        {"chad.dll", "XDspSubmitCommand", 0, &pg6_gthunk_xdsp_submit_command},
+        {"xapu.dll", "XApuConnect", 0, &pg6_gthunk_xapu_connect},
+        {"xapu.dll", "XApuDequeueResult", 0, &pg6_gthunk_xapu_dequeue_result},
+        {"xapu.dll", "XApuDisconnect", 0, &pg6_gthunk_xapu_disconnect},
+        {"xapu.dll", "XApuEnqueueCommand", 0, &pg6_gthunk_xapu_enqueue_command},
+        {"xapu.dll", "XApuGetResultCount", 0, &pg6_gthunk_xapu_get_result_count},
+        {"combase.dll", "CoCreateInstance", 0, &pg6_gthunk_co_create_instance},
+    };
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const GuestExport& e : kExports) {
+        const uint64_t proc = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e.thunk));
+        if (playgta6::guest::guest_callable_for_proc(proc) == 0) {
+            playgta6::guest::register_host_callable(e.thunk, e.name, proc);
+        }
+        win32::register_export(e.module, e.name, e.ordinal, proc);
+    }
+}
+
+void reset_xbox_scarlett_guest() {
+    scheduler().shutdown();
+    scheduler().set_idle_retire_timeout_ms(0u);
+    g_active_batches.store(0u, std::memory_order_relaxed);
+    g_worker_busy_since_ms.store(0, std::memory_order_relaxed);
+    detail::reset_input_guest();
+    reset_audio_endpoint();
+    {
+        ModuleState& st = module_state();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        st.factory.reset();
+    }
+    Counters& c = counters();
+    c.requests_completed = 0;
+    c.requests_failed = 0;
+    c.requests_cancelled = 0;
+    c.bytes_delivered = 0;
+    c.file_reads = 0;
+    c.coalesced_requests = 0;
+    c.decompressed_requests = 0;
+    c.submits = 0;
+    c.physical_page_requests = 0;
+    c.bcpack_requests = 0;
+    c.bcpack_decoded = 0;
+    c.worker_threads = 1;
+    c.max_gap = 64 * 1024;
+    c.max_span = 4 * 1024 * 1024;
+    c.staging_size = 32 * 1024 * 1024;
+    OnceFlags& f = once();
+    f.bad_options = false;
+    f.bcpack = false;
+    f.bad_pages = false;
+    f.bad_request = false;
+    f.read_failed = false;
+    f.inflate_failed = false;
+    f.bcpack_failed = false;
+    f.bad_signal = false;
+    f.closed_queue = false;
+    g_fence_signal_hook.store(nullptr, std::memory_order_release);
+}
+
+}  // namespace playgta6::os::scarlett::guest_api
+
+extern "C" {
+
+void pg6_gthunk_dstorage_get_factory(void* state) {
+    playgta6::guest::com::function_thunk<&playgta6::os::scarlett::guest_api::dstorage_get_factory>()(state);
+}
+
+}  // extern "C"
